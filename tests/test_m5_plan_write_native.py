@@ -15,7 +15,7 @@ from creepguard.log import parse_log
 from creepguard.model import CopperFeature, HoleFeature, PcbComponent, PourInfo, build_board
 from creepguard.plan import PairTarget, Slot, plan_fix, slot_refusal_codes
 from creepguard.receipt import read_receipt, validate_receipt
-from creepguard.rules import resolve_pair_thresholds
+from creepguard.rules import resolve_pair_thresholds, trace_pair_thresholds
 from creepguard.units import mm_to_pcb
 from creepguard.write import WriteRefused, apply_fix_plan, build_slot_fill_line, rollback_from_receipt
 
@@ -579,3 +579,64 @@ required_clearance_mm = 4.0
     assert cli.main(args) == 2
     assert json.loads(capsys.readouterr().out)["drc"]["code"] == "PROJECT_IDENTITY_MISMATCH"
     assert calls[-2:] == ["doctor", "session"]
+
+
+def stub_compare(geometry_status, geometry_rules, native_rules, pairs=(("L", "SELV"),)):
+    """Complete synthetic comparison evidence with an empty DRC delta."""
+    def stub(argv):
+        assert argv[1:] == ["doctor"]
+        return {"ok": True, "value": {"connected": True}}
+
+    return native.native_compare_contract(
+        geometry_status, board_uuid="b", conductor_pairs=pairs,
+        before_sha256="a" * 64, after_sha256="b" * 64,
+        geometry_rules=geometry_rules, native_rules=native_rules,
+        before_distances=[4.2] * len(pairs), after_distances=[7.1] * len(pairs),
+        slots_retained=True, manufacturing_hashes={"drill": "c" * 64},
+        manufacturing_slots_verified=True, before_items=[], after_items=[],
+        evidence_kind="OFFLINE_STUB", runner=stub)
+
+
+@pytest.mark.parametrize("native_rules,expected_mm", [
+    ({"SELV::L": {"creepage_mm": 1.0}}, 1.0),
+    ({"SELV::L": 6.000002}, 6.000002),
+    ({"N->SELV": 6.0}, None),
+    ({"L->SELV": 0}, None),
+    ({"L->SELV": float("nan")}, None),
+    ({"L->SELV": {"creepage_raw": float("inf")}}, None),
+    ([{"creepage_mm": 6.0}], None),
+])
+def test_stub_empty_drc_cannot_establish_matching_rules(native_rules, expected_mm):
+    geometry = [{"pair": ["L", "SELV"], "required_creepage_mm": 6.0}]
+    result = stub_compare("PASS", geometry, native_rules)
+    assert result["drc"]["status"] == "PASS" and result["geometry_status"] == "PASS"
+    assert result["native_status"] == result["status"] == "UNMEASURED"
+    assert result["exit_code"] == 2 and result["rules_comparable"] is False
+    reason = "RULE_MISMATCH" if expected_mm is not None else "NATIVE_RULES_NOT_COMPARABLE"
+    assert reason in result["refusal_codes"]
+    assert result["rule_diffs"] == [
+        {"pair": ["L", "SELV"], "geometry_creepage_mm": 6.0,
+         "native_creepage_mm": expected_mm, "reason": reason}]
+
+
+def test_stub_rule_mismatch_preserves_geometry_failure():
+    result = stub_compare("FAIL", {("SELV", "L"): 6.0},
+                          [{"a": "L", "b": "SELV", "value_mm": 1.0}])
+    assert result["status"] == result["geometry_status"] == "FAIL"
+    assert result["exit_code"] == 1 and result["native_status"] == "UNMEASURED"
+    assert result["rules_comparable"] is False and "RULE_MISMATCH" in result["refusal_codes"]
+    diff, = result["rule_diffs"]
+    assert diff["pair"] == ["L", "SELV"]
+    assert (diff["geometry_creepage_mm"], diff["native_creepage_mm"]) == (6.0, 1.0)
+
+
+def test_stub_raw_native_rules_match_cli_thresholds_by_pair():
+    # The CLI supplies traces in target order. Native rows have independent pair identities.
+    geometry = [trace_pair_thresholds(target(rule).thresholds) for rule in (
+        replace(SIGNED, b="net:SELV"), replace(SIGNED, a="net:N", required_creepage_mm=2.54))]
+    rules = [{"pair": "GND::N", "creepage_raw": 10},
+             {"pair": "SELV->L", "creepageDistance": 6.0 / 0.254, "unit": "mm"}]
+    result = stub_compare("PASS", geometry, rules, pairs=[["L", "SELV"], ["N", "GND"]])
+    assert result["status"] == result["native_status"] == "PASS" and result["exit_code"] == 0
+    assert result["rules_comparable"] is True and result["rule_diffs"] == []
+    assert result["refusal_codes"] == []

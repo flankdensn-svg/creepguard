@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -30,4 +31,6 @@ def test_invalid_command():
 
 
 def test_version():
-    assert __version__ == "0.1.0"
+    metadata = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    project = tomllib.loads(metadata.read_text(encoding="utf-8"))["project"]
+    assert project["version"] == __version__ == "1.0.0"

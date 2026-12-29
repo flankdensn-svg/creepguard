@@ -15,7 +15,7 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-from . import __version__
+from . import __version__, units
 
 CLI_NOT_INSTALLED = "CLI_NOT_INSTALLED"
 _EXIT = {"FAIL": 1, "UNMEASURED": 2, "PASS": 0}
@@ -296,6 +296,100 @@ def verify_with_native_policy(geometry_status: str, *, require_native_drc: bool 
     return {**verdict("", "PASS"), "drc": report}
 
 
+def _pair_key(pair) -> tuple[str, str] | None:
+    if isinstance(pair, dict):
+        if "pair" in pair and ("a" in pair or "b" in pair):
+            if _pair_key(pair["pair"]) != _pair_key((pair.get("a"), pair.get("b"))):
+                return None
+        pair = pair.get("pair", (pair.get("a"), pair.get("b")))
+    if isinstance(pair, str):
+        pair = re.split(r"->|::", pair)
+    if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not all(map(_present, pair)):
+        return None
+    a, b = sorted(name.strip() for name in pair)
+    return (a, b) if a != b else None
+
+
+def _same_mm(a: float, b: float) -> bool:
+    # Absolute tolerance only, including the boundary at exactly 1e-6 mm.
+    return max(a, b) <= min(a, b) + 1e-6
+
+
+def _creepage_mm(row) -> float | None:
+    """Reject conflicting aliases rather than letting a display value hide a raw rule."""
+    if not isinstance(row, dict):
+        row = {"value_mm": row}
+    values = []
+    try:
+        for context in (row, row.get("ruleContext")):
+            if isinstance(context, dict):
+                values.extend(units.rule_mm(context[k]) for k in ("creepage_raw", "creepageDistance")
+                              if k in context)
+        values.extend(row[k] for k in ("creepage_mm", "required_creepage_mm", "value_mm") if k in row)
+        creep = row.get("creepage")
+        if isinstance(creep, dict) and "required_mm" in creep:
+            if creep.get("state", "RESOLVED") != "RESOLVED" or creep.get("usable", True) is not True:
+                return None
+            values.append(creep["required_mm"])
+        if not values or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+                             for v in values):
+            return None
+    except (ValueError, OverflowError):
+        return None
+    return float(values[0]) if _same_mm(min(values), max(values)) else None
+
+
+def _index_pair_rules(rules, geometry_pairs=()):
+    """Only the CLI's ordered geometry traces may inherit the target pair by position."""
+    if isinstance(rules, dict) and rules.keys() & {"pair", "a", "b"}:
+        rules = [rules]
+    keyed = isinstance(rules, dict)
+    if keyed:
+        entries = rules.items()
+    elif isinstance(rules, (list, tuple)):
+        entries = enumerate(rules)
+    else:
+        return {}
+    indexed = {}
+    for key, row in entries:
+        pair = _pair_key(key) if keyed else None
+        value = _creepage_mm(row)
+        if isinstance(row, dict) and row.keys() & {"pair", "a", "b"}:
+            declared = _pair_key(row)
+            if pair is not None and pair != declared:
+                value = None
+            else:
+                pair = declared
+        elif (not keyed and len(rules) == len(geometry_pairs) and isinstance(row, dict)
+              and isinstance(row.get("creepage"), dict) and "required_mm" in row["creepage"]):
+            pair = geometry_pairs[key]
+        if pair is None:
+            continue
+        # Repeated layers/states must agree. Never silently overwrite a bad threshold.
+        if pair in indexed and indexed[pair] != value:
+            value = None
+        indexed[pair] = value
+    return indexed
+
+
+def _compare_pair_rules(conductor_pairs, geometry_rules, native_rules):
+    pairs = [_pair_key(pair) for pair in conductor_pairs]
+    geometry = _index_pair_rules(geometry_rules, pairs)
+    native = _index_pair_rules(native_rules)
+    diffs = []
+    for pair in dict.fromkeys(pairs):
+        g, n = geometry.get(pair), native.get(pair)
+        if g is None or n is None:
+            reason = "NATIVE_RULES_NOT_COMPARABLE"
+        elif not _same_mm(g, n):
+            reason = "RULE_MISMATCH"
+        else:
+            continue
+        diffs.append({"pair": list(pair) if pair else None, "geometry_creepage_mm": g,
+                      "native_creepage_mm": n, "reason": reason})
+    return bool(pairs) and not diffs, diffs
+
+
 def native_compare_contract(geometry_status: str = "UNMEASURED", *, board_uuid: str = "",
                             conductor_pairs=(), before_sha256: str = "", after_sha256: str = "",
                             geometry_rules=None, native_rules=None, before_distances=None,
@@ -304,7 +398,13 @@ def native_compare_contract(geometry_status: str = "UNMEASURED", *, board_uuid: 
                             evidence_kind: str = "UNMEASURED", runner=None) -> dict:
     """Compose supplied same-board evidence. A probe alone cannot verify a board."""
     doctor = probe_doctor(runner)
-    pairs = list(conductor_pairs)
+    if isinstance(conductor_pairs, (str, dict)):
+        pairs = [conductor_pairs]
+    else:
+        pairs = list(conductor_pairs or ())
+        if len(pairs) == 2 and all(isinstance(p, str) and not re.search(r"->|::", p) for p in pairs):
+            pairs = [pairs]
+    rules_comparable, rule_diffs = _compare_pair_rules(pairs, geometry_rules, native_rules)
     diff = (diff_drc_violations(before_items, after_items)
             if before_items is not None and after_items is not None else None)
     reasons = []
@@ -326,16 +426,20 @@ def native_compare_contract(geometry_status: str = "UNMEASURED", *, board_uuid: 
             reasons.append("SLOT_NOT_RETAINED")
         if manufacturing_slots_verified is False:
             reasons.append("MANUFACTURING_SLOT_MISMATCH")
-    elif not all((board_uuid, pairs, valid_hashes, geometry_rules, native_rules, before_distances,
+    elif not all((board_uuid, valid_hashes, before_distances,
                   after_distances, slots_retained is True, manufacturing_slots_verified is True,
                   evidence_kind, evidence_kind != "UNMEASURED")):
         reasons.append("NATIVE_EVIDENCE_INCOMPLETE")
-    else:
+    if not rules_comparable:
+        status = "UNMEASURED"
+        reasons.extend(dict.fromkeys(d["reason"] for d in rule_diffs) or ["NATIVE_RULES_NOT_COMPARABLE"])
+    elif not reasons:
         status = "PASS"
     policy = _policy(geometry_status, status, reasons[0] if reasons else "")
     return {**policy, "versions": {"creepguard": __version__, "cli": doctor.get("value", {}).get("version")},
             "board_uuid": board_uuid, "conductor_pairs": pairs, "before_sha256": before_sha256,
             "after_sha256": after_sha256, "rules": {"geometry": geometry_rules, "native": native_rules},
+            "rules_comparable": rules_comparable, "rule_diffs": rule_diffs,
             "distances": {"before": before_distances, "after": after_distances},
             "slots_retained": slots_retained, "manufacturing_hashes": manufacturing_hashes,
             "manufacturing_slots_verified": manufacturing_slots_verified, "drc": diff,

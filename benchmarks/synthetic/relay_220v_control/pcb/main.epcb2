@@ -1,0 +1,48 @@
+{"type":"DOCHEAD"}||{"uuid":"7b8e8ceddeb75860883c31b062c35b85","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Sense resistor"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-39.37007874015748,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":39.37007874015748,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"b79f18c745875842a88dd43ed2aee408","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"PC817"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-196.8503937007874,"centerY":39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":-196.8503937007874,"centerY":-39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad3","ticket":4}||{"num":"3","layerId":1,"centerX":196.8503937007874,"centerY":-39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad4","ticket":5}||{"num":"4","layerId":1,"centerX":196.8503937007874,"centerY":39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"4c580ed18d9655f1b503d16ad8186a8a","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"SRD-05VDC"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":236.2204724409449,"centerY":39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":236.2204724409449,"centerY":-39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad3","ticket":4}||{"num":"3","layerId":1,"centerX":-236.2204724409449,"centerY":-39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad4","ticket":5}||{"num":"4","layerId":1,"centerX":-236.2204724409449,"centerY":39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"fc10d15168775bb191d390101bfd8374","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Line test pad"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":0.0,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"d99a0b822c8b580982bcef4faf172947","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Return test pad"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":0.0,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"2c082d3be229575398643d6ad7ecc121","docType":"PCB","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"SYNTHETIC(E1/E2) · 220 V 智能继电器控制板"}|
+{"type":"BOARD","id":"outline","ticket":2}||{"path":["R",-787.4015748031496,669.2913385826772,1574.8031496062993,1338.5826771653544,0,0]}|
+{"type":"LAYER","id":["LAYER",1],"ticket":3}||{"layerId":1,"layerType":"TOP","name":"TOP"}|
+{"type":"LAYER_PHYS","id":["LAYER_PHYS",1],"ticket":4}||{"layerId":1,"zIndex":1}|
+{"type":"LAYER","id":["LAYER",2],"ticket":5}||{"layerId":2,"layerType":"BOTTOM","name":"BOTTOM"}|
+{"type":"LAYER_PHYS","id":["LAYER_PHYS",2],"ticket":6}||{"layerId":2,"zIndex":2}|
+{"type":"COMPONENT","id":"R1","ticket":7}||{"x":-472.4409448818898,"y":354.33070866141736,"layerId":1,"attrs":{"Designator":"R1","Manufacturer Part":"Sense resistor","Footprint":"7b8e8ceddeb75860883c31b062c35b85"}}|
+{"type":"PAD_NET","id":["PAD_NET","R1","1","pad1"],"ticket":8}||{"padNet":"AC_L"}|
+{"type":"PAD_NET","id":["PAD_NET","R1","2","pad2"],"ticket":9}||{"padNet":"SENSE_L"}|
+{"type":"COMPONENT","id":"U1","ticket":10}||{"x":0.0,"y":393.7007874015748,"layerId":1,"attrs":{"Designator":"U1","Manufacturer Part":"PC817","Footprint":"b79f18c745875842a88dd43ed2aee408"}}|
+{"type":"PAD_NET","id":["PAD_NET","U1","1","pad1"],"ticket":11}||{"padNet":"SENSE_L"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","2","pad2"],"ticket":12}||{"padNet":"AC_N"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","3","pad3"],"ticket":13}||{"padNet":"GND"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","4","pad4"],"ticket":14}||{"padNet":"CTRL"}|
+{"type":"COMPONENT","id":"K1","ticket":15}||{"x":0.0,"y":-393.7007874015748,"layerId":1,"attrs":{"Designator":"K1","Manufacturer Part":"SRD-05VDC","Footprint":"4c580ed18d9655f1b503d16ad8186a8a"}}|
+{"type":"PAD_NET","id":["PAD_NET","K1","1","pad1"],"ticket":16}||{"padNet":"SELV_5V"}|
+{"type":"PAD_NET","id":["PAD_NET","K1","2","pad2"],"ticket":17}||{"padNet":"CTRL"}|
+{"type":"PAD_NET","id":["PAD_NET","K1","3","pad3"],"ticket":18}||{"padNet":"AC_L"}|
+{"type":"PAD_NET","id":["PAD_NET","K1","4","pad4"],"ticket":19}||{"padNet":"LOAD_L"}|
+{"type":"COMPONENT","id":"J1","ticket":20}||{"x":-102.36220472440945,"y":0.0,"layerId":1,"attrs":{"Designator":"J1","Manufacturer Part":"Line test pad","Footprint":"fc10d15168775bb191d390101bfd8374"}}|
+{"type":"PAD_NET","id":["PAD_NET","J1","1","pad1"],"ticket":21}||{"padNet":"AC_L"}|
+{"type":"COMPONENT","id":"J2","ticket":22}||{"x":102.36220472440945,"y":0.0,"layerId":1,"attrs":{"Designator":"J2","Manufacturer Part":"Return test pad","Footprint":"d99a0b822c8b580982bcef4faf172947"}}|
+{"type":"PAD_NET","id":["PAD_NET","J2","1","pad1"],"ticket":23}||{"padNet":"GND"}|
+{"type":"RULE","id":["RULE","CREEPAGE","isolation"],"ticket":24}||{"ruleState":"DEFAULT","ruleContext":{"creepageDistance":25,"ignoreLayer":false,"unit":"mm"}}|
+{"type":"RULE_SELECTOR","id":["RULE_SELECTOR","ALL"],"ticket":25}||{"ruleOrder":1,"ruleKeyValue":{"CREEPAGE":"isolation"}}|

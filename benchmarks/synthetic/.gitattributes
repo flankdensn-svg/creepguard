@@ -1,0 +1,6 @@
+# Keep the generated UTF-8 fixtures byte-identical with core.autocrlf enabled.
+*.eprj3 text eol=lf
+*.epcb2 text eol=lf
+*.esch2 text eol=lf
+*.toml text eol=lf
+BENCHMARK_META.json text eol=lf

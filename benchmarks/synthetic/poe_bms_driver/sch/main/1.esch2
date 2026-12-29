@@ -1,0 +1,25 @@
+{"type":"DOCHEAD"}||{"uuid":"069465d285ca52d8904de8adfb895a1a","docType":"SCH_PAGE","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"SYNTHETIC(E1/E2) · 48 V PoE/BMS 隔离驱动板"}|
+{"type":"WIRE","id":"U1-1","ticket":2}||{"netName":"AUX_5V","startX":60,"startY":100,"endX":40,"endY":100}|
+{"type":"WIRE","id":"U1-2","ticket":3}||{"netName":"POE_RET","startX":60,"startY":110,"endX":40,"endY":110}|
+{"type":"WIRE","id":"U1-3","ticket":4}||{"netName":"IN_A","startX":60,"startY":120,"endX":40,"endY":120}|
+{"type":"WIRE","id":"U1-4","ticket":5}||{"netName":"POE_TX","startX":60,"startY":130,"endX":40,"endY":130}|
+{"type":"WIRE","id":"U1-5","ticket":6}||{"netName":"IN_C","startX":60,"startY":140,"endX":40,"endY":140}|
+{"type":"WIRE","id":"U1-6","ticket":7}||{"netName":"OUT_D","startX":60,"startY":150,"endX":40,"endY":150}|
+{"type":"WIRE","id":"U1-7","ticket":8}||{"netName":"EN_1","startX":60,"startY":160,"endX":40,"endY":160}|
+{"type":"WIRE","id":"U1-8","ticket":9}||{"netName":"POE_RET","startX":60,"startY":170,"endX":40,"endY":170}|
+{"type":"WIRE","id":"U1-9","ticket":10}||{"netName":"BMS_RET","startX":140,"startY":180,"endX":160,"endY":180}|
+{"type":"WIRE","id":"U1-10","ticket":11}||{"netName":"EN_2","startX":140,"startY":190,"endX":160,"endY":190}|
+{"type":"WIRE","id":"U1-11","ticket":12}||{"netName":"IN_D","startX":140,"startY":200,"endX":160,"endY":200}|
+{"type":"WIRE","id":"U1-12","ticket":13}||{"netName":"OUT_C","startX":140,"startY":210,"endX":160,"endY":210}|
+{"type":"WIRE","id":"U1-13","ticket":14}||{"netName":"BMS_RX","startX":140,"startY":220,"endX":160,"endY":220}|
+{"type":"WIRE","id":"U1-14","ticket":15}||{"netName":"OUT_A","startX":140,"startY":230,"endX":160,"endY":230}|
+{"type":"WIRE","id":"U1-15","ticket":16}||{"netName":"BMS_RET","startX":140,"startY":240,"endX":160,"endY":240}|
+{"type":"WIRE","id":"U1-16","ticket":17}||{"netName":"BMS_5V","startX":140,"startY":250,"endX":160,"endY":250}|
+{"type":"COMPONENT","id":"U1","ticket":18}||{"x":100,"y":100,"attrs":{"Designator":"U1","Manufacturer Part":"ISO7741","Footprint":"826191dad8fc5da799421ad7b7d36577"},"pins":[{"number":"1","name":"VCC1","netName":"AUX_5V","x":-40,"y":0},{"number":"2","name":"GND1","netName":"POE_RET","x":-40,"y":10},{"number":"3","name":"INA","netName":"IN_A","x":-40,"y":20},{"number":"4","name":"INB","netName":"POE_TX","x":-40,"y":30},{"number":"5","name":"INC","netName":"IN_C","x":-40,"y":40},{"number":"6","name":"OUTD","netName":"OUT_D","x":-40,"y":50},{"number":"7","name":"EN1","netName":"EN_1","x":-40,"y":60},{"number":"8","name":"GND1","netName":"POE_RET","x":-40,"y":70},{"number":"9","name":"GND2","netName":"BMS_RET","x":40,"y":80},{"number":"10","name":"EN2","netName":"EN_2","x":40,"y":90},{"number":"11","name":"IND","netName":"IN_D","x":40,"y":100},{"number":"12","name":"OUTC","netName":"OUT_C","x":40,"y":110},{"number":"13","name":"OUTB","netName":"BMS_RX","x":40,"y":120},{"number":"14","name":"OUTA","netName":"OUT_A","x":40,"y":130},{"number":"15","name":"GND2","netName":"BMS_RET","x":40,"y":140},{"number":"16","name":"VCC2","netName":"BMS_5V","x":40,"y":150}]}|
+{"type":"WIRE","id":"U2-1","ticket":19}||{"netName":"POE_48V","startX":60,"startY":3700,"endX":40,"endY":3700}|
+{"type":"WIRE","id":"U2-2","ticket":20}||{"netName":"POE_RET","startX":60,"startY":3710,"endX":40,"endY":3710}|
+{"type":"WIRE","id":"U2-3","ticket":21}||{"netName":"AUX_5V","startX":140,"startY":3720,"endX":160,"endY":3720}|
+{"type":"COMPONENT","id":"U2","ticket":22}||{"x":100,"y":3700,"attrs":{"Designator":"U2","Manufacturer Part":"48V buck","Footprint":"a6c8fbdd310f51dda2f54d76c0865e89"},"pins":[{"number":"1","name":"VIN","netName":"POE_48V","x":-40,"y":0},{"number":"2","name":"GND","netName":"POE_RET","x":-40,"y":10},{"number":"3","name":"VOUT","netName":"AUX_5V","x":40,"y":20}]}|
+{"type":"WIRE","id":"J1-1","ticket":23}||{"netName":"AUX_SENSE","startX":60,"startY":4700,"endX":40,"endY":4700}|
+{"type":"COMPONENT","id":"J1","ticket":24}||{"x":100,"y":4700,"attrs":{"Designator":"J1","Manufacturer Part":"Sense test pad","Footprint":"a4f3d92050b15500930f7876c61ca478"},"pins":[{"number":"1","name":"S","netName":"AUX_SENSE","x":-40,"y":0}]}|

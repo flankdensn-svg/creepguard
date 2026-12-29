@@ -1,0 +1,8 @@
+{
+  "name": "relay_220v_control",
+  "evidence_level": "E1/E2 SYNTHETIC",
+  "counts_toward_goal4_real_isolated_eprj3": false,
+  "purpose": "AC_L ↔ GND 初距 4.2 mm，原生规则 25 × 0.254 = 6.35 mm，整域双态验收。",
+  "board_uuid": "2c082d3be229575398643d6ad7ecc121",
+  "board_sha256": "c1b61518ba67da15574824b731a72a17ac20d7a77208d0fbd862a3124995f6a3"
+}

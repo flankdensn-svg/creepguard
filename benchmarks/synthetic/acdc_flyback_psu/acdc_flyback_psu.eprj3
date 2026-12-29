@@ -1,0 +1,8 @@
+{
+  "title": "SYNTHETIC(E1/E2) · AC-DC 隔离反激电源板",
+  "evidence_kind": "SYNTHETIC(E1/E2)",
+  "board_uuid": "bb67b6392fb75c54a913d1f7b8bf01d1",
+  "schematic_uuid": "c40b2820629e564b8ecf08c2586918e8",
+  "pcb": "pcb/main.epcb2",
+  "schematic": "sch/main/1.esch2"
+}

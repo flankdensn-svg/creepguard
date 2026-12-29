@@ -1,0 +1,19 @@
+{"type":"DOCHEAD"}||{"uuid":"3c1002d4e6745db2b03d6a31b35de60f","docType":"SCH_PAGE","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"SYNTHETIC(E1/E2) · 220 V 智能继电器控制板"}|
+{"type":"WIRE","id":"R1-1","ticket":2}||{"netName":"AC_L","startX":60,"startY":100,"endX":40,"endY":100}|
+{"type":"WIRE","id":"R1-2","ticket":3}||{"netName":"SENSE_L","startX":140,"startY":110,"endX":160,"endY":110}|
+{"type":"COMPONENT","id":"R1","ticket":4}||{"x":100,"y":100,"attrs":{"Designator":"R1","Manufacturer Part":"Sense resistor","Footprint":"7b8e8ceddeb75860883c31b062c35b85"},"pins":[{"number":"1","name":"1","netName":"AC_L","x":-40,"y":0},{"number":"2","name":"2","netName":"SENSE_L","x":40,"y":10}]}|
+{"type":"WIRE","id":"U1-1","ticket":5}||{"netName":"SENSE_L","startX":60,"startY":900,"endX":40,"endY":900}|
+{"type":"WIRE","id":"U1-2","ticket":6}||{"netName":"AC_N","startX":60,"startY":910,"endX":40,"endY":910}|
+{"type":"WIRE","id":"U1-3","ticket":7}||{"netName":"GND","startX":140,"startY":920,"endX":160,"endY":920}|
+{"type":"WIRE","id":"U1-4","ticket":8}||{"netName":"CTRL","startX":140,"startY":930,"endX":160,"endY":930}|
+{"type":"COMPONENT","id":"U1","ticket":9}||{"x":100,"y":900,"attrs":{"Designator":"U1","Manufacturer Part":"PC817","Footprint":"b79f18c745875842a88dd43ed2aee408"},"pins":[{"number":"1","name":"A","netName":"SENSE_L","x":-40,"y":0},{"number":"2","name":"K","netName":"AC_N","x":-40,"y":10},{"number":"3","name":"E","netName":"GND","x":40,"y":20},{"number":"4","name":"C","netName":"CTRL","x":40,"y":30}]}|
+{"type":"WIRE","id":"K1-1","ticket":10}||{"netName":"SELV_5V","startX":140,"startY":2100,"endX":160,"endY":2100}|
+{"type":"WIRE","id":"K1-2","ticket":11}||{"netName":"CTRL","startX":140,"startY":2110,"endX":160,"endY":2110}|
+{"type":"WIRE","id":"K1-3","ticket":12}||{"netName":"AC_L","startX":60,"startY":2120,"endX":40,"endY":2120}|
+{"type":"WIRE","id":"K1-4","ticket":13}||{"netName":"LOAD_L","startX":60,"startY":2130,"endX":40,"endY":2130}|
+{"type":"COMPONENT","id":"K1","ticket":14}||{"x":100,"y":2100,"attrs":{"Designator":"K1","Manufacturer Part":"SRD-05VDC","Footprint":"4c580ed18d9655f1b503d16ad8186a8a"},"pins":[{"number":"1","name":"COIL1","netName":"SELV_5V","x":40,"y":0},{"number":"2","name":"COIL2","netName":"CTRL","x":40,"y":10},{"number":"3","name":"COM","netName":"AC_L","x":-40,"y":20},{"number":"4","name":"NO","netName":"LOAD_L","x":-40,"y":30}]}|
+{"type":"WIRE","id":"J1-1","ticket":15}||{"netName":"AC_L","startX":60,"startY":3300,"endX":40,"endY":3300}|
+{"type":"COMPONENT","id":"J1","ticket":16}||{"x":100,"y":3300,"attrs":{"Designator":"J1","Manufacturer Part":"Line test pad","Footprint":"fc10d15168775bb191d390101bfd8374"},"pins":[{"number":"1","name":"L","netName":"AC_L","x":-40,"y":0}]}|
+{"type":"WIRE","id":"J2-1","ticket":17}||{"netName":"GND","startX":60,"startY":3900,"endX":40,"endY":3900}|
+{"type":"COMPONENT","id":"J2","ticket":18}||{"x":100,"y":3900,"attrs":{"Designator":"J2","Manufacturer Part":"Return test pad","Footprint":"d99a0b822c8b580982bcef4faf172947"},"pins":[{"number":"1","name":"0V","netName":"GND","x":-40,"y":0}]}|

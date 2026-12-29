@@ -1,0 +1,8 @@
+{
+  "name": "acdc_flyback_psu",
+  "evidence_level": "E1/E2 SYNTHETIC",
+  "counts_toward_goal4_real_isolated_eprj3": false,
+  "purpose": "T1 槽宽 1.05 → 0.85 mm。CY1 双态沿面通过，空气 3.0 mm 不足，拒改。",
+  "board_uuid": "bb67b6392fb75c54a913d1f7b8bf01d1",
+  "board_sha256": "16cb8dec03127bdcb25cb9987f309e58c2942bc056e1081e632e0e1956647902"
+}

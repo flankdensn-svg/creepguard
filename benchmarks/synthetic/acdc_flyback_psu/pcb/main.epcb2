@@ -1,0 +1,53 @@
+{"type":"DOCHEAD"}||{"uuid":"a0b55445516a557784870b0c5bdbabb5","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Bridge rectifier"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-78.74015748031496,"centerY":39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":-78.74015748031496,"centerY":-39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad3","ticket":4}||{"num":"3","layerId":1,"centerX":78.74015748031496,"centerY":39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad4","ticket":5}||{"num":"4","layerId":1,"centerX":78.74015748031496,"centerY":-39.37007874015748,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"9261ba2274c65585b66d006cef6c7509","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"EE25 flyback transformer"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-102.36220472440945,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":-102.36220472440945,"centerY":98.4251968503937,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad3","ticket":4}||{"num":"3","layerId":1,"centerX":102.36220472440945,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad4","ticket":5}||{"num":"4","layerId":1,"centerX":102.36220472440945,"centerY":98.4251968503937,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"84e551806d245df595047d36739395dc","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Flyback switch"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-39.37007874015748,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":39.37007874015748,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad3","ticket":4}||{"num":"3","layerId":1,"centerX":0.0,"centerY":-78.74015748031496,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"25b082e0b51552018f9fb01cb22a2126","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Output diode"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-39.37007874015748,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":39.37007874015748,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"8426a82dc1455d80953a9fcb4577f0ce","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Y1"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-78.74015748031496,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":78.74015748031496,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"bb67b6392fb75c54a913d1f7b8bf01d1","docType":"PCB","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"SYNTHETIC(E1/E2) · AC-DC 隔离反激电源板"}|
+{"type":"BOARD","id":"outline","ticket":2}||{"path":["R",-787.4015748031496,669.2913385826772,1574.8031496062993,1338.5826771653544,0,0]}|
+{"type":"LAYER","id":["LAYER",1],"ticket":3}||{"layerId":1,"layerType":"TOP","name":"TOP"}|
+{"type":"LAYER_PHYS","id":["LAYER_PHYS",1],"ticket":4}||{"layerId":1,"zIndex":1}|
+{"type":"LAYER","id":["LAYER",2],"ticket":5}||{"layerId":2,"layerType":"BOTTOM","name":"BOTTOM"}|
+{"type":"LAYER_PHYS","id":["LAYER_PHYS",2],"ticket":6}||{"layerId":2,"zIndex":2}|
+{"type":"COMPONENT","id":"BR1","ticket":7}||{"x":-472.4409448818898,"y":314.96062992125985,"layerId":1,"attrs":{"Designator":"BR1","Manufacturer Part":"Bridge rectifier","Footprint":"a0b55445516a557784870b0c5bdbabb5"}}|
+{"type":"PAD_NET","id":["PAD_NET","BR1","1","pad1"],"ticket":8}||{"padNet":"AC_L"}|
+{"type":"PAD_NET","id":["PAD_NET","BR1","2","pad2"],"ticket":9}||{"padNet":"AC_N"}|
+{"type":"PAD_NET","id":["PAD_NET","BR1","3","pad3"],"ticket":10}||{"padNet":"BUS_P"}|
+{"type":"PAD_NET","id":["PAD_NET","BR1","4","pad4"],"ticket":11}||{"padNet":"PRI_RET"}|
+{"type":"COMPONENT","id":"T1","ticket":12}||{"x":0.0,"y":0.0,"layerId":1,"attrs":{"Designator":"T1","Manufacturer Part":"EE25 flyback transformer","Footprint":"9261ba2274c65585b66d006cef6c7509"}}|
+{"type":"PAD_NET","id":["PAD_NET","T1","1","pad1"],"ticket":13}||{"padNet":"BUS_P"}|
+{"type":"PAD_NET","id":["PAD_NET","T1","2","pad2"],"ticket":14}||{"padNet":"DRAIN"}|
+{"type":"PAD_NET","id":["PAD_NET","T1","3","pad3"],"ticket":15}||{"padNet":"SEC_P"}|
+{"type":"PAD_NET","id":["PAD_NET","T1","4","pad4"],"ticket":16}||{"padNet":"SEC_RET"}|
+{"type":"COMPONENT","id":"Q1","ticket":17}||{"x":-393.7007874015748,"y":-157.48031496062993,"layerId":1,"attrs":{"Designator":"Q1","Manufacturer Part":"Flyback switch","Footprint":"84e551806d245df595047d36739395dc"}}|
+{"type":"PAD_NET","id":["PAD_NET","Q1","1","pad1"],"ticket":18}||{"padNet":"DRAIN"}|
+{"type":"PAD_NET","id":["PAD_NET","Q1","2","pad2"],"ticket":19}||{"padNet":"PRI_RET"}|
+{"type":"PAD_NET","id":["PAD_NET","Q1","3","pad3"],"ticket":20}||{"padNet":"PWM"}|
+{"type":"COMPONENT","id":"D1","ticket":21}||{"x":393.7007874015748,"y":236.2204724409449,"layerId":1,"attrs":{"Designator":"D1","Manufacturer Part":"Output diode","Footprint":"25b082e0b51552018f9fb01cb22a2126"}}|
+{"type":"PAD_NET","id":["PAD_NET","D1","1","pad1"],"ticket":22}||{"padNet":"SEC_P"}|
+{"type":"PAD_NET","id":["PAD_NET","D1","2","pad2"],"ticket":23}||{"padNet":"VOUT"}|
+{"type":"COMPONENT","id":"CY1","ticket":24}||{"x":0.0,"y":-393.7007874015748,"layerId":1,"attrs":{"Designator":"CY1","Manufacturer Part":"Y1","Footprint":"8426a82dc1455d80953a9fcb4577f0ce"}}|
+{"type":"PAD_NET","id":["PAD_NET","CY1","1","pad1"],"ticket":25}||{"padNet":"PRI_RET"}|
+{"type":"PAD_NET","id":["PAD_NET","CY1","2","pad2"],"ticket":26}||{"padNet":"SEC_RET"}|
+{"type":"FILL","id":"bb67b6392fb75c54","ticket":27}||{"groupId":0,"layerId":12,"fillStyle":"SOLID","zIndex":-1,"locked":false,"netName":"","width":0,"path":[[20.669291338582678,-137.7952755905512,"L",20.669291338582678,137.7952755905512,"ARC",180,-20.669291338582678,137.7952755905512,"L",-20.669291338582678,-137.7952755905512,"ARC",180,20.669291338582678,-137.7952755905512]],"isBridgingCopper":false,"networkList":[],"refs":[]}|

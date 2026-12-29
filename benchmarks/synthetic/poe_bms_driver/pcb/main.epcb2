@@ -1,0 +1,57 @@
+{"type":"DOCHEAD"}||{"uuid":"826191dad8fc5da799421ad7b7d36577","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"ISO7741"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-102.36220472440945,"centerY":236.2204724409449,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":-102.36220472440945,"centerY":177.16535433070868,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad3","ticket":4}||{"num":"3","layerId":1,"centerX":-102.36220472440945,"centerY":118.11023622047244,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad4","ticket":5}||{"num":"4","layerId":1,"centerX":-102.36220472440945,"centerY":59.05511811023622,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad5","ticket":6}||{"num":"5","layerId":1,"centerX":-102.36220472440945,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad6","ticket":7}||{"num":"6","layerId":1,"centerX":-102.36220472440945,"centerY":-59.05511811023622,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad7","ticket":8}||{"num":"7","layerId":1,"centerX":-102.36220472440945,"centerY":-118.11023622047244,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad8","ticket":9}||{"num":"8","layerId":1,"centerX":-102.36220472440945,"centerY":-177.16535433070868,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad9","ticket":10}||{"num":"9","layerId":1,"centerX":102.36220472440945,"centerY":-177.16535433070868,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad10","ticket":11}||{"num":"10","layerId":1,"centerX":102.36220472440945,"centerY":-118.11023622047244,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad11","ticket":12}||{"num":"11","layerId":1,"centerX":102.36220472440945,"centerY":-59.05511811023622,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad12","ticket":13}||{"num":"12","layerId":1,"centerX":102.36220472440945,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad13","ticket":14}||{"num":"13","layerId":1,"centerX":102.36220472440945,"centerY":59.05511811023622,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad14","ticket":15}||{"num":"14","layerId":1,"centerX":102.36220472440945,"centerY":118.11023622047244,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad15","ticket":16}||{"num":"15","layerId":1,"centerX":102.36220472440945,"centerY":177.16535433070868,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad16","ticket":17}||{"num":"16","layerId":1,"centerX":102.36220472440945,"centerY":236.2204724409449,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"a6c8fbdd310f51dda2f54d76c0865e89","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"48V buck"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":-78.74015748031496,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad2","ticket":3}||{"num":"2","layerId":1,"centerX":0.0,"centerY":-78.74015748031496,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"PAD","id":"pad3","ticket":4}||{"num":"3","layerId":1,"centerX":78.74015748031496,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"a4f3d92050b15500930f7876c61ca478","docType":"FOOTPRINT","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"Sense test pad"}|
+{"type":"PAD","id":"pad1","ticket":2}||{"num":"1","layerId":1,"centerX":0.0,"centerY":0.0,"exposure":"EXPOSED","defaultPad":{"padType":"RECT","width":39.37007874015748,"height":39.37007874015748}}|
+{"type":"DOCHEAD"}||{"uuid":"fbb4e630714b533ab5c12acb5a57b341","docType":"PCB","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"SYNTHETIC(E1/E2) · 48 V PoE/BMS 隔离驱动板"}|
+{"type":"BOARD","id":"outline","ticket":2}||{"path":["R",-787.4015748031496,669.2913385826772,1574.8031496062993,1338.5826771653544,0,0]}|
+{"type":"LAYER","id":["LAYER",1],"ticket":3}||{"layerId":1,"layerType":"TOP","name":"TOP"}|
+{"type":"LAYER_PHYS","id":["LAYER_PHYS",1],"ticket":4}||{"layerId":1,"zIndex":1}|
+{"type":"LAYER","id":["LAYER",2],"ticket":5}||{"layerId":2,"layerType":"BOTTOM","name":"BOTTOM"}|
+{"type":"LAYER_PHYS","id":["LAYER_PHYS",2],"ticket":6}||{"layerId":2,"zIndex":2}|
+{"type":"COMPONENT","id":"U1","ticket":7}||{"x":0.0,"y":0.0,"layerId":1,"attrs":{"Designator":"U1","Manufacturer Part":"ISO7741","Footprint":"826191dad8fc5da799421ad7b7d36577"}}|
+{"type":"PAD_NET","id":["PAD_NET","U1","1","pad1"],"ticket":8}||{"padNet":"AUX_5V"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","2","pad2"],"ticket":9}||{"padNet":"POE_RET"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","3","pad3"],"ticket":10}||{"padNet":"IN_A"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","4","pad4"],"ticket":11}||{"padNet":"POE_TX"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","5","pad5"],"ticket":12}||{"padNet":"IN_C"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","6","pad6"],"ticket":13}||{"padNet":"OUT_D"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","7","pad7"],"ticket":14}||{"padNet":"EN_1"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","8","pad8"],"ticket":15}||{"padNet":"POE_RET"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","9","pad9"],"ticket":16}||{"padNet":"BMS_RET"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","10","pad10"],"ticket":17}||{"padNet":"EN_2"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","11","pad11"],"ticket":18}||{"padNet":"IN_D"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","12","pad12"],"ticket":19}||{"padNet":"OUT_C"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","13","pad13"],"ticket":20}||{"padNet":"BMS_RX"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","14","pad14"],"ticket":21}||{"padNet":"OUT_A"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","15","pad15"],"ticket":22}||{"padNet":"BMS_RET"}|
+{"type":"PAD_NET","id":["PAD_NET","U1","16","pad16"],"ticket":23}||{"padNet":"BMS_5V"}|
+{"type":"COMPONENT","id":"U2","ticket":24}||{"x":-472.4409448818898,"y":0.0,"layerId":1,"attrs":{"Designator":"U2","Manufacturer Part":"48V buck","Footprint":"a6c8fbdd310f51dda2f54d76c0865e89"}}|
+{"type":"PAD_NET","id":["PAD_NET","U2","1","pad1"],"ticket":25}||{"padNet":"POE_48V"}|
+{"type":"PAD_NET","id":["PAD_NET","U2","2","pad2"],"ticket":26}||{"padNet":"POE_RET"}|
+{"type":"PAD_NET","id":["PAD_NET","U2","3","pad3"],"ticket":27}||{"padNet":"AUX_5V"}|
+{"type":"COMPONENT","id":"J1","ticket":28}||{"x":-551.1811023622048,"y":393.7007874015748,"layerId":1,"attrs":{"Designator":"J1","Manufacturer Part":"Sense test pad","Footprint":"a4f3d92050b15500930f7876c61ca478"}}|
+{"type":"PAD_NET","id":["PAD_NET","J1","1","pad1"],"ticket":29}||{"padNet":"AUX_SENSE"}|
+{"type":"FILL","id":"fbb4e630714b533a","ticket":30}||{"groupId":0,"layerId":12,"fillStyle":"SOLID","zIndex":-1,"locked":false,"netName":"","width":0,"path":[[18.700787401574804,-137.7952755905512,"L",18.700787401574804,137.7952755905512,"ARC",180,-18.700787401574804,137.7952755905512,"L",-18.700787401574804,-137.7952755905512,"ARC",180,18.700787401574804,-137.7952755905512]],"isBridgingCopper":false,"networkList":[],"refs":[]}|

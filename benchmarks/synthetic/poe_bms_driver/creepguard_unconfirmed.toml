@@ -1,0 +1,24 @@
+# SYNTHETIC(E1/E2) · 签核仅指下列回归用例的输入约定，无实物认证或标准符合性声明。
+[standard]
+pollution_degree = 2
+
+[fab]
+slot_width_tol_mm = 0.2
+
+[domains.primary]
+category = "HIGH_DC"
+nets = ["AUX_5V","POE_RET","IN_A","POE_TX","IN_C","OUT_D","EN_1","POE_48V","AUX_SENSE"]
+
+[domains.secondary]
+category = "SELV"
+nets = ["BMS_5V","BMS_RET","OUT_A","BMS_RX","OUT_C","IN_D","EN_2"]
+
+[[pairs]]
+a = "net:POE_TX"
+b = "net:BMS_RX"
+insulation = "REINFORCED"
+dc_v = 48.0
+required_creepage_mm = 6.0
+required_clearance_mm = 4.0
+spec_confirmed = false
+basis = "待确认"

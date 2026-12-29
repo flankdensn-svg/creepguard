@@ -1,0 +1,24 @@
+# SYNTHETIC(E1/E2) · 签核仅指下列回归用例的输入约定，无实物认证或标准符合性声明。
+[standard]
+pollution_degree = 2
+
+[fab]
+slot_width_tol_mm = 0.2
+
+[domains.primary]
+category = "MAINS_HV"
+nets = ["AC_L","AC_N","SENSE_L","LOAD_L"]
+
+[domains.secondary]
+category = "SELV"
+nets = ["SELV_5V","GND","CTRL"]
+
+[[pairs]]
+a = "domain:primary"
+b = "domain:secondary"
+insulation = "REINFORCED"
+rms_v = 220.0
+required_creepage_mm = 6.0
+required_clearance_mm = 4.0
+spec_confirmed = true
+basis = "SYNTHETIC(E1/E2) / M7-R 整域开槽及回滚 / 沿面 6.0 mm，空气 4.0 mm"

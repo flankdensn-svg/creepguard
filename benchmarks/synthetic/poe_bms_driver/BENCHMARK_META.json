@@ -1,0 +1,8 @@
+{
+  "name": "poe_bms_driver",
+  "evidence_level": "E1/E2 SYNTHETIC",
+  "counts_toward_goal4_real_isolated_eprj3": false,
+  "purpose": "0.95 mm 槽双态桥接，AUX_SENSE 未定级。变体单测签核门禁。",
+  "board_uuid": "fbb4e630714b533ab5c12acb5a57b341",
+  "board_sha256": "abe47d42f2c47ce43d97605454bccad64b7e8d8c12f74d64519538af146d0304"
+}

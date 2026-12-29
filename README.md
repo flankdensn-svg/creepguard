@@ -1,79 +1,165 @@
-# CreepGuard · PCB 安规爬电间隙与自动开槽工具
+# CreepGuard 1.0.0 · PCB 安规爬电间隙与自动开槽工具
 
 #嘉立创EDA AI生态热身赛
 
-CreepGuard 面向 PCB 高压隔离检查与开槽修复，尊重嘉立创 EDA 官方 `TRuleContext.CREEPAGE` 规则，目标是让工具在**真实板上能修、能拒改、能复验**。
+CreepGuard 读取嘉立创 EDA 工程，分别检查**沿面爬电距离（Creepage）**和**空中电气间隙（Clearance）**。当空气间隙足够、沿面距离不足时，可预演开槽，在授权后写入工程副本，并用回执复验和回滚。空气路径可以跨过同面槽口，开槽无法补足过小的空气间隙。
 
-**当前为 M1 开发基线，包版本为 `0.1.0`。** `v1.0.0` 是后续发布目标。目前可以查看帮助、检查命令名和参数。七个子命令均为占位入口，不读取或改写工程，也不运行 DRC。无 `lceda-pro` 客户端时，实机原生 DRC 对照状态为 **`UNMEASURED / CLI_NOT_INSTALLED`**。M1 尚未实现客户端探测。
+| 证据来源 | M7 结果 |
+| --- | --- |
+| [REAL_OPENSOURCE](benchmarks/real_projects/MANIFEST.json) | 3 个真实 `.epro2` 仅作解析回归，缓存大小和 SHA-256 均匹配。G4 合格真实隔离 `.eprj3` 为 **0 / 3** |
+| [SYNTHETIC(E1/E2)](benchmarks/synthetic/) | 3 套合成隔离工程。继电器板在副本上完成开槽、复验、报告和回滚，反激与 PoE/BMS 两板按预期拒写 |
+| 实机原生 DRC 对照 | **`UNMEASURED / CLI_NOT_INSTALLED`**。本机缺客户端，未取得同板实机或制造证据 |
 
-## 安装与试用
+[验收记录](ACCEPTANCE.md)列出定向测试的 8 项通过结果及未测范围。合成板用于验证软件行为，不能据此认定实物符合安规或直接投产。
 
-需要 Python 3.11 或更高版本。在仓库根目录使用已有环境即可查看帮助并运行测试。测试需要 `pytest>=8.0`。
+## 安装与环境
 
-**PowerShell**
+需要 Python ≥ 3.11、`shapely>=2.0`、`networkx>=3.0`。开发测试另需 `pytest>=8.0`。在仓库根目录使用已具备依赖的环境即可运行源码。
 
 ```powershell
-$env:PYTHONPATH = "src"
+$env:PYTHONPATH = (Resolve-Path src).Path
 python -m creepguard.cli --help
-pytest -q
+python -m creepguard.cli doctor --json
 ```
 
-**Linux / macOS**
-
-```sh
-PYTHONPATH=src python -m creepguard.cli --help
-PYTHONPATH=src pytest -q
-```
-
-如需安装 `creepguard` 命令，可在已激活的虚拟环境中执行以下步骤。开发环境可将第一行的 `.` 换成 `".[dev]"`，同时安装测试依赖。
+Linux / macOS 可用 `export PYTHONPATH="$PWD/src"`。若希望在虚拟环境中安装命令行入口，可运行以下命令。开发安装可把 `.` 换成 `".[dev]"`。
 
 ```sh
 python -m pip install -e .
 creepguard --help
 ```
 
-运行时依赖为 `shapely>=2.0` 和 `networkx>=3.0`。CLI 仅使用 Python 标准库，`pytest` 仅用于开发测试。
+安装后可将下文的 `python -m creepguard.cli` 换成 `creepguard`。`doctor --json` 的 `checks` 列出解释器、依赖、Schema 冲突和客户端探测结果。缺客户端时预期退出 `2`，离线几何检查仍可使用。安装与 MCP 示例按当前接口编写，本轮未执行。
 
-## 命令与退出码
+## 快速上手 · 在合成副本上走完闭环
 
-`creepguard --help` 列出下表中的七个命令，`creepguard inspect --help` 等子命令帮助也返回 `0`。M1 只接受命令名和帮助选项。单独运行任一合法命令（例如 `creepguard inspect`）会向标准错误输出 `UNMEASURED: not implemented yet (M1 skeleton)`，并返回 `2`。
+以下 PowerShell 示例从仓库根目录执行。每次创建独立临时目录，保留输入、基线和回执。`inspect` 找到已知违例时退出 `1`，可用 `$LASTEXITCODE` 查看。
 
-| 子命令 | 后续用途 |
-| --- | --- |
-| `doctor` | 检查运行环境，探测原生客户端 |
-| `inspect` | 只读加载工程，分别检查爬电距离与电气间隙 |
-| `fix` | 默认预演开槽方案，列出拒改原因，仅在显式授权后写回 |
-| `verify` | 复算几何结果，按要求对照原生 DRC |
-| `rollback` | 核对文件哈希，依据回执恢复备份 |
-| `report` | 从证据生成单文件离线 HTML 报告 |
-| `mcp` | 通过标准输入输出提供 MCP 工具 |
+```powershell
+$demo = Join-Path ([IO.Path]::GetTempPath()) ("cg-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $demo | Out-Null
+$p = Join-Path $demo "relay"
+$r = Join-Path $demo "receipt.json"
+$before = Join-Path $demo "before.json"
+$html = Join-Path $demo "report.html"
+Copy-Item -Recurse -LiteralPath benchmarks/synthetic/relay_220v_control -Destination $p
 
-| 退出码 | 契约 |
-| --- | --- |
-| `0` | `PASS`，所有目标通过且无阻断性未测项。帮助正常显示也返回 `0`，不代表板级检查通过。 |
-| `1` | `FAIL`，存在确定性违例。 |
-| `2` | `UNMEASURED`，缺少必需证据。M1 的占位命令也使用此码。 |
-| `64` | 命令行参数错误，包括缺少子命令、未知命令或不支持的参数。 |
-
-后续结果默认按 `FAIL > UNMEASURED > PASS` 汇总。按[执行蓝图](docs/EXECUTION_PLAN.md)，请求 `verify --require-native-drc` 或 `--native-compare` 时若缺少客户端，退出码固定为 `2`，原因记为 `CLI_NOT_INSTALLED`，JSON 仍保留已知几何 `FAIL`。这些选项尚未在 M1 开放。
-
-## 规则和证据边界
-
-- 官方 [TRuleContext](https://prodocs.lceda.cn/cn/format/schemas/t-rule-context/) 已定义 `CREEPAGE`。后续将读取原生规则，并在同一块板、同一组规则下对照实机 DRC。格式定义本身不能证明实机运行结果。
-- **Creepage（沿面爬电距离）与 Clearance（空中电气间隙）独立计算、独立判定。** 开槽可能延长沿面路径，同面导体间的空气路径仍可跨槽直达。爬电距离合格时，电气间隙仍可能失败。
-- 规则长度用 `rule_mm(x) = 0.254 * x`，`unit` 仅控制显示。PCB 坐标用 `pcb_mm(x) = 0.0254 * x`。两种输入分别转换，M2 将用独立类型和十倍差异回归测试防止混用。
-- 未逐行核对原版标准正文的条目标记为 `RULE_UNVERIFIED → UNMEASURED`，禁止据此写回。真实开源板与合成板的证据分别记录，详见[验收计划](ACCEPTANCE.md)。
-
-## 目录与开源边界
-
-```text
-docs/EXECUTION_PLAN.md      里程碑与接口契约
-src/creepguard/             Python 包和 CLI 入口
-tests/                      M1 命令行和版本测试
-skills/creepguard/          预留的 Agent 调用说明目录
-benchmarks/real_projects/   真实开源工程来源与校验信息（预留）
-benchmarks/synthetic/       E1/E2 合成样例与反例（预留）
-ACCEPTANCE.md               G1–G4 目标和证据要求
+python -m creepguard.cli inspect $p --format text
+python -m creepguard.cli inspect $p --format json --out $before
+python -m creepguard.cli fix $p --dry-run
 ```
 
-本项目使用 [MIT 许可证](LICENSE)。仓库不打包 GPL/CERN 许可的第三方原工程二进制。M7 计划通过 `benchmarks/real_projects/MANIFEST.json` 记录来源、版本、许可依据、板号和 SHA-256，由 `fetch_real.py` 下载并校验到已忽略的 `cache/`。第三方工程遵循各自的许可证。
+`AC_L ↔ GND` 初距约 4.200 mm。空气要求 4.000 mm，沿面要求 6.350 mm，预期 `CREEPAGE_FAIL`。`fix` 默认预演，返回 `PLANNED`、`geometry_before=FAIL` 和一个候选槽。查看 `diff.slots`、`after_nominal`、`after_worst` 与移除该槽的反事实结果后，再决定是否写入。
+
+仅在确认本次方案和目标副本后执行下面的写回。`--receipt` 应指向新文件，`--out-dir` 保存备份与原始回执。
+
+```powershell
+python -m creepguard.cli fix $p --apply --receipt $r --out-dir (Join-Path $demo "backup")
+python -m creepguard.cli verify $p --receipt $r
+python -m creepguard.cli verify $p --receipt $r --require-native-drc
+python -m creepguard.cli report $p --receipt $r --slot-index 0 --out $html
+```
+
+| 步骤 | 预期 JSON 与退出码 |
+| --- | --- |
+| 写回 | `APPLIED`，退出 `0`，记录 `before_sha256`、`after_sha256` 与 `receipt`。实测追加 1 个 1.20 mm 的 `FILL(12, SOLID, groupId=0, zIndex=-1)` |
+| 离线复验 | `geometry=PASS`，退出 `0`。12 个网络对双态双过。关键对名义沿面 7.111–7.118 mm，最坏沿面 6.910–6.916 mm，空气保持 4.200 mm |
+| 要求原生 DRC | 缺客户端时退出 `2`，`status=UNMEASURED`、`drc.code=CLI_NOT_INSTALLED`。`geometry_status` 保留独立的几何结果 |
+| 导出报告 | 本例退出 `0`，`rows=37`，`out` 为 HTML 文件路径。报告退出码反映当前板的几何状态 |
+
+### 阅读离线 HTML
+
+用浏览器打开 `$html`，允许本地 JavaScript 即可，无需 CDN。顶部显示当前板的证据类别、违例数和最坏裕量。下方可切换不开槽基线、候选槽和最坏加工公差，分别显示沿面与空气路径。滚轮缩放，拖动平移，复选框控制图层。
+
+滑杆从 0.60 到 2.40 mm，每档 0.05 mm，共 37 档。生成报告时已逐档计算名义宽 `w` 与最坏宽 `w − 0.20 mm`。例如本例调到 1.05 mm 时，最坏宽仅 0.85 mm，低于计槽门槛。滑杆不会写回工程。`--slot-index` 从 0 开始。无回执可省略 `--receipt`，没有可复算槽时只显示明细和原因，`rows=0`。
+
+### 回滚
+
+确认要撤销修改后，保留回执和备份，使用同一个工程副本执行回滚。
+
+```powershell
+python -m creepguard.cli rollback $p --receipt $r
+Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $p "pcb/main.epcb2")
+```
+
+成功返回 `RESTORED` 和原始 `sha256`，退出 `0`。如果源文件或备份已变化，遇到 `STALE_FILE` 应停止并保留现场。HTML 仍记录生成时的板状态。
+
+## 反例和其他 CLI 用法
+
+沿用上面的 `$demo`，把另外两套工程也复制到临时目录。
+
+```powershell
+$f = Join-Path $demo "flyback"
+$d = Join-Path $demo "driver"
+Copy-Item -Recurse -LiteralPath benchmarks/synthetic/acdc_flyback_psu -Destination $f
+Copy-Item -Recurse -LiteralPath benchmarks/synthetic/poe_bms_driver -Destination $d
+python -m creepguard.cli inspect $f
+python -m creepguard.cli fix $f --dry-run
+python -m creepguard.cli inspect $d
+python -m creepguard.cli fix $d --dry-run --config (Join-Path $d "creepguard_unconfirmed.toml")
+```
+
+- **反激板**的 T1 槽宽 1.05 mm，最坏 0.85 mm，`inspect` 报 `TOLERANCE_MARGIN_WARNING`。CY1 焊盘沿面双态通过，空气仅 3.000 mm。预演返回 `REFUSED / CLEARANCE_FAIL`，退出 `1`，`diff.shift_suggestions` 建议至少移开 1.000 mm。
+- **PoE/BMS 板**的 `AUX_SENSE` 未定级，`inspect` 报 `UNKNOWN_DOMAIN`。0.95 mm 槽按灰尘桥接处理，名义和最坏沿面均失败，退出 `1`。未签核变体单独声明该测试点的合成域，使 `basis="待确认"` 独立触发 `SPEC_UNCONFIRMED`，预演退出 `2`。验收测试还在副本上实际请求了 `--apply`，两板均拒写，文件保持不变。
+
+### 输入、规则和退出码
+
+- `inspect`、`fix`、`verify`、`report` 接受工程目录或 `.eprj3` 标记文件，默认读取工程旁的 `creepguard.toml`，也可用 `--config` 指定同一配置。只读 `.epro2` 归档不接受写回。多板工程用 `inspect`、`fix` 或 `report` 的 `--board` 传唯一 UUID 或标题。例如 `python -m creepguard.cli inspect benchmarks/real_projects/cache/DSP_C2000.epro2 --board PCB1`。缺少域与配对规则时不能判过。
+- [执行蓝图](docs/EXECUTION_PLAN.md)说明了 `TRuleContext.CREEPAGE` 中的 `creepageDistance`、`ignoreLayer` 和 `unit`。规则长度 **1 单位 = 10 mil = 0.254 mm**，`unit` 仅影响显示。PCB 坐标 1 单位 = 1 mil = 0.0254 mm。`rule_mm(10) = 2.54 mm`，`pcb_mm(10) = 0.254 mm`。混用会差十倍。
+- 继电器板的 `ruleOrder` 选择器关联原值 25，沿面下限为 `max(6.00, 25 × 0.254) = 6.35 mm`。原生零值不能豁免检查。`inspect` 中 `air`、`creep`、`worst` 的 `L/U/req` 采用整数 µm，`thresholds` 中的 `required_mm` 为 mm。判定使用舍入前的数值。
+- 合成配置的 `spec_confirmed=true` 和 `basis` 只确认对应测试条件。未按原版正文核验的标准条目按 `RULE_UNVERIFIED → UNMEASURED` 禁写。未知域、缺少铺铜缓存或公差未知等也会阻断写回。`groupId` 的官方 Schema 类型与字段说明存在冲突，本地写入策略使用数字 0，详见 `doctor`。
+- 一般按 `FAIL > UNMEASURED > PASS` 汇总。退出 `0` 表示本次操作成功，`1` 表示确定违例，`2` 表示未测或缺必需证据，`64` 表示 CLI 参数错误。预演成功只表明找到了方案，仍需复验写回后的几何。
+
+### 基线与原生对照
+
+在写回之后、回滚之前使用以下可选命令。`--before` 可传修复前的 `inspect` JSON、基线工程或原生 DRC JSON。实时请求须先在客户端打开并激活目标 PCB，提供匹配的会话 ID。
+
+```powershell
+python -m creepguard.cli verify $p --receipt $r --before $before
+python -m creepguard.cli verify $p --receipt $r --require-native-drc --session "<会话ID>"
+python -m creepguard.cli verify $p --receipt $r --native-compare --manifest "<同板证据.json>"
+```
+
+对照清单须绑定 `board_uuid`、`before_sha256` 和 `after_sha256`，并提供 `native_rules`、`before_items`、`after_items`、`slots_retained`、`manufacturing_hashes`、`manufacturing_slots_verified` 及 `evidence_kind`。语料目录的 `MANIFEST.json` 只描述来源与缓存。原生格式定义和客户端探测都不能替代同板 DRC。缺客户端时，`--require-native-drc` 或 `--native-compare` 固定返回 `2 / CLI_NOT_INSTALLED`，JSON 保留已知几何 `FAIL`。
+
+## MCP · 六个工具
+
+在已回滚的继电器副本中启动服务。沿用上文的绝对 `PYTHONPATH`，仅授权当前目录。其他项目可重复指定 `--allow-root`。
+
+```powershell
+Push-Location $p
+try {
+    python -m creepguard.cli mcp --allow-root .
+} finally {
+    Pop-Location
+}
+```
+
+客户端使用 UTF-8、每行一条 JSON-RPC 2.0 消息。单独发送初始化请求，收到响应后继续。支持 `2024-11-05` 和 `2025-03-26`，后者支持批量请求。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cg_doctor","arguments":{}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cg_inspect","arguments":{"p":"."}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cg_plan_fix","arguments":{"p":"."}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cg_apply_fix","arguments":{"p":".","planId":"<本次计划ID>","confirm_write":false}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"cg_verify","arguments":{"p":"."}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"cg_rollback","arguments":{"p":".","receiptId":"<本次回执ID>","confirm_write":false}}}
+```
+
+`tools/list` 预期返回 6 个工具。将 `result.content[0].text` 再解析为 JSON，读取 `exit`、`geometry`、`codes` 和 `data`。`isError=false` 也可能有几何违例。`cg_inspect` 和 `cg_plan_fix` 可传 `c` 指定配置。`cg_verify` 使用默认配置，可传 `b` 作为基线，`native` 请求对照，`require_native_drc` 与 `session` 请求目标板实测。
+
+示例中两次写操作均会返回 `CONFIRM_WRITE_REQUIRED`，因此复验仍看到原始违例。只有用户分别确认写回和回滚后，客户端才可提交相应的确认值和本会话实际的 `data.planId` 或 `data.receiptId`。计划为一次性，禁止代理代为确认。详见 [Agent 操作手册](skills/creepguard/SKILL.md)。
+
+## 语料和复现
+
+```powershell
+python benchmarks/real_projects/fetch_real.py --verify-only
+pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
+```
+
+离线校验只读 `cache/`，成功逐项打印 `OK`、字节数和 SHA-256，缺失或不符退出 `1`。测试在缓存不全时跳过缓存校验。需要联网补齐缺失原包时，运行 `python benchmarks/real_projects/fetch_real.py`。已有文件校验失败时保留原文件。`python benchmarks/synthetic/generate_synthetic.py` 会按固定输入重新生成三套合成工程，请勿直接在样例目录中试写。
+
+本仓库使用 [MIT 许可证](LICENSE)。真实工程遵循各自许可，第三方原包只放在 Git 已忽略的缓存中。`.epro` 转换候选与许可未核实的排除项另列于清单，均不计入 G4。

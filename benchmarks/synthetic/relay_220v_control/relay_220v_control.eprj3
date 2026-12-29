@@ -1,0 +1,8 @@
+{
+  "title": "SYNTHETIC(E1/E2) · 220 V 智能继电器控制板",
+  "evidence_kind": "SYNTHETIC(E1/E2)",
+  "board_uuid": "2c082d3be229575398643d6ad7ecc121",
+  "schematic_uuid": "3c1002d4e6745db2b03d6a31b35de60f",
+  "pcb": "pcb/main.epcb2",
+  "schematic": "sch/main/1.esch2"
+}

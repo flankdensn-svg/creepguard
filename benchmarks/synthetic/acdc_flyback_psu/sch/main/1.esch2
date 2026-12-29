@@ -1,0 +1,22 @@
+{"type":"DOCHEAD"}||{"uuid":"c40b2820629e564b8ecf08c2586918e8","docType":"SCH_PAGE","client":"synthetic"}|
+{"type":"META","id":"META","ticket":1}||{"title":"SYNTHETIC(E1/E2) · AC-DC 隔离反激电源板"}|
+{"type":"WIRE","id":"BR1-1","ticket":2}||{"netName":"AC_L","startX":60,"startY":100,"endX":40,"endY":100}|
+{"type":"WIRE","id":"BR1-2","ticket":3}||{"netName":"AC_N","startX":60,"startY":110,"endX":40,"endY":110}|
+{"type":"WIRE","id":"BR1-3","ticket":4}||{"netName":"BUS_P","startX":140,"startY":120,"endX":160,"endY":120}|
+{"type":"WIRE","id":"BR1-4","ticket":5}||{"netName":"PRI_RET","startX":140,"startY":130,"endX":160,"endY":130}|
+{"type":"COMPONENT","id":"BR1","ticket":6}||{"x":100,"y":100,"attrs":{"Designator":"BR1","Manufacturer Part":"Bridge rectifier","Footprint":"a0b55445516a557784870b0c5bdbabb5"},"pins":[{"number":"1","name":"AC1","netName":"AC_L","x":-40,"y":0},{"number":"2","name":"AC2","netName":"AC_N","x":-40,"y":10},{"number":"3","name":"+","netName":"BUS_P","x":40,"y":20},{"number":"4","name":"-","netName":"PRI_RET","x":40,"y":30}]}|
+{"type":"WIRE","id":"T1-1","ticket":7}||{"netName":"BUS_P","startX":60,"startY":1300,"endX":40,"endY":1300}|
+{"type":"WIRE","id":"T1-2","ticket":8}||{"netName":"DRAIN","startX":60,"startY":1310,"endX":40,"endY":1310}|
+{"type":"WIRE","id":"T1-3","ticket":9}||{"netName":"SEC_P","startX":140,"startY":1320,"endX":160,"endY":1320}|
+{"type":"WIRE","id":"T1-4","ticket":10}||{"netName":"SEC_RET","startX":140,"startY":1330,"endX":160,"endY":1330}|
+{"type":"COMPONENT","id":"T1","ticket":11}||{"x":100,"y":1300,"attrs":{"Designator":"T1","Manufacturer Part":"EE25 flyback transformer","Footprint":"9261ba2274c65585b66d006cef6c7509"},"pins":[{"number":"1","name":"PRI1","netName":"BUS_P","x":-40,"y":0},{"number":"2","name":"PRI2","netName":"DRAIN","x":-40,"y":10},{"number":"3","name":"SEC1","netName":"SEC_P","x":40,"y":20},{"number":"4","name":"SEC2","netName":"SEC_RET","x":40,"y":30}]}|
+{"type":"WIRE","id":"Q1-1","ticket":12}||{"netName":"DRAIN","startX":60,"startY":2500,"endX":40,"endY":2500}|
+{"type":"WIRE","id":"Q1-2","ticket":13}||{"netName":"PRI_RET","startX":140,"startY":2510,"endX":160,"endY":2510}|
+{"type":"WIRE","id":"Q1-3","ticket":14}||{"netName":"PWM","startX":60,"startY":2520,"endX":40,"endY":2520}|
+{"type":"COMPONENT","id":"Q1","ticket":15}||{"x":100,"y":2500,"attrs":{"Designator":"Q1","Manufacturer Part":"Flyback switch","Footprint":"84e551806d245df595047d36739395dc"},"pins":[{"number":"1","name":"D","netName":"DRAIN","x":-40,"y":0},{"number":"2","name":"S","netName":"PRI_RET","x":40,"y":10},{"number":"3","name":"G","netName":"PWM","x":-40,"y":20}]}|
+{"type":"WIRE","id":"D1-1","ticket":16}||{"netName":"SEC_P","startX":60,"startY":3500,"endX":40,"endY":3500}|
+{"type":"WIRE","id":"D1-2","ticket":17}||{"netName":"VOUT","startX":140,"startY":3510,"endX":160,"endY":3510}|
+{"type":"COMPONENT","id":"D1","ticket":18}||{"x":100,"y":3500,"attrs":{"Designator":"D1","Manufacturer Part":"Output diode","Footprint":"25b082e0b51552018f9fb01cb22a2126"},"pins":[{"number":"1","name":"A","netName":"SEC_P","x":-40,"y":0},{"number":"2","name":"K","netName":"VOUT","x":40,"y":10}]}|
+{"type":"WIRE","id":"CY1-1","ticket":19}||{"netName":"PRI_RET","startX":60,"startY":4300,"endX":40,"endY":4300}|
+{"type":"WIRE","id":"CY1-2","ticket":20}||{"netName":"SEC_RET","startX":140,"startY":4310,"endX":160,"endY":4310}|
+{"type":"COMPONENT","id":"CY1","ticket":21}||{"x":100,"y":4300,"attrs":{"Designator":"CY1","Manufacturer Part":"Y1","Footprint":"8426a82dc1455d80953a9fcb4577f0ce"},"pins":[{"number":"1","name":"1","netName":"PRI_RET","x":-40,"y":0},{"number":"2","name":"2","netName":"SEC_RET","x":40,"y":10}]}|
