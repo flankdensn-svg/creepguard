@@ -242,9 +242,10 @@ def test_arcs_bezier_strokes_copper_layers_and_poured():
                   hole=dict(holeType="ROUND", width=2, height=2))),
               row("FILL", "c", dict(layerId=2, fillStyle="SOLID", path=["CIRCLE", 0, 0, 3])),
               row("POUR", "pour", dict(layerId=15, netName="HV")),
+              # Preserve the original 2 mil radius and stroke in 10 mil cache units.
               row("POURED", ["POURED", "pour"], dict(pourFill=[
-                  dict(path=[["CIRCLE", 3, 4, 2]], fill=True),
-                  dict(path=[[1, 1, "L", 2, 2]], fill=False, strokeWidth=2)])))
+                  dict(path=[["CIRCLE", 0.3, 0.4, 0.2]], fill=True),
+                  dict(path=[[0.1, 0.1, "L", 0.2, 0.2]], fill=False, strokeWidth=0.2)])))
     assert [layer.layer_id for layer in b.stack] == [1, 15, 2]
     assert [f.layer_id for f in b.copper if f.source_type == "VIA"] == [1, 15]
     assert [f.source_type for f in b.copper[2:]] == ["ARC", "POLY", "PAD", "PAD", "FILL", "POURED", "POURED"]
@@ -264,8 +265,10 @@ def test_missing_cache_and_negative_plane():
 
 def test_damaged_poured_ring_is_flagged_and_recovered_only_for_copper():
     bow = [0, 0, "L", 10, 10, 0, 10, 10, 0, 0, 0]
+    # The same 10 mil bow tie spans one cache unit but ten PCB slot units.
+    cached_bow = [0, 0, "L", 1, 1, 0, 1, 1, 0, 0, 0]
     b = board(row("POUR", "p", {"layerId": 1}),
-              row("POURED", ["POURED", "p"], {"pourFill": [{"path": [bow]}]}),
+              row("POURED", ["POURED", "p"], {"pourFill": [{"path": [cached_bow]}]}),
               row("FILL", "s", {"layerId": 12, "fillStyle": "SOLID", "path": [bow]}))
     assert not b.holes
     assert len(b.copper) == 1 and b.copper[0].geom.is_valid

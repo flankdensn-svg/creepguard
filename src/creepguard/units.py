@@ -49,6 +49,15 @@ def pcb_mm(x: float | PcbLength) -> float:
     return 0.0254 * (x.value if isinstance(x, PcbLength) else _number(x))
 
 
+def poured_mm(x: float) -> float:
+    """POURED.pourFill lengths in 10 mil increments, including strokeWidth.
+
+    Observed in .epro2 editVersion 3.2.91 and 4.1.140. Other versions
+    remain unverified. Parent POUR contours still use ordinary PCB mil.
+    """
+    return 0.254 * _number(x)
+
+
 def mm_to_pcb(mm: float) -> float:
     return _number(mm) / 0.0254
 

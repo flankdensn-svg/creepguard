@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -16,7 +17,7 @@ from shapely.geometry.base import BaseGeometry
 from .log import Diagnostic, Document, LogRecord
 from .reader import LoadedProject
 from .selector import RuleRecord, RuleSelector, parse_rules
-from .units import pcb_mm, sch_mm
+from .units import pcb_mm, poured_mm, sch_mm
 
 Exposure = Literal["EXPOSED", "COVERED", "UNKNOWN"]
 XY = tuple[float, float]
@@ -148,11 +149,11 @@ def _paths(path: list) -> list[list]:
     return path if isinstance(path[0], list) else [path]
 
 
-def _path(path: list, filled: bool) -> BaseGeometry:
-    """Decode one TPcbSinglePolygon in PCB mil, with no editor scaling."""
+def _path(path: list, filled: bool, *, mm: Callable[[float], float] = pcb_mm) -> BaseGeometry:
+    """Convert lengths before sampling arcs. Rotations and sweeps are in degrees."""
     if path[0] == "R":
         _, x, y, w, h, angle, r = path
-        x, y, w, h, r = map(pcb_mm, (x, y, w, h, r))
+        x, y, w, h, r = map(mm, (x, y, w, h, r))
         rect = affinity.translate(_rect(w, h, r), x + w / 2, y - h / 2)
         shape = _rotate(rect, angle, (x, y))
         return shape if filled else shape.exterior
@@ -160,10 +161,10 @@ def _path(path: list, filled: bool) -> BaseGeometry:
         _, x, y, r = path
         if r <= 0:
             raise ValueError("invalid radius")
-        shape = Point(pcb_mm(x), pcb_mm(y)).buffer(pcb_mm(r))
+        shape = Point(mm(x), mm(y)).buffer(mm(r))
         return shape if filled else shape.exterior
 
-    points = [(pcb_mm(path[0]), pcb_mm(path[1]))]
+    points = [(mm(path[0]), mm(path[1]))]
     pos = 2
     while pos < len(path):
         op = path[pos]
@@ -172,11 +173,11 @@ def _path(path: list, filled: bool) -> BaseGeometry:
             if pos == len(path) or isinstance(path[pos], str):
                 raise ValueError("missing line endpoint")
             while pos < len(path) and not isinstance(path[pos], str):
-                points.append((pcb_mm(path[pos]), pcb_mm(path[pos + 1])))
+                points.append((mm(path[pos]), mm(path[pos + 1])))
                 pos += 2
         elif op in ("ARC", "CARC"):
             angle, x, y = path[pos:pos + 3]
-            points.extend(_arc(points[-1], (pcb_mm(x), pcb_mm(y)), angle)[1:])
+            points.extend(_arc(points[-1], (mm(x), mm(y)), angle)[1:])
             pos += 3
         elif op == "C":
             raise NotImplementedError("cubic Bezier path")
@@ -195,10 +196,11 @@ def parse_pcb_path(path: list, diagnostics: list[Diagnostic], *, filled: bool = 
         diagnostics.append(record.diagnostic(code, message) if record else Diagnostic(code, message))
 
     try:
-        geom = _path(path, filled)
+        is_poured = record is not None and record.type == "POURED"
+        geom = _path(path, filled, mm=poured_mm if is_poured else pcb_mm)
         # Real pour caches can have self-touching rings. Keep the polygonal
         # components and flag the approximation. Never repair an outline or slot.
-        if record and record.type == "POURED" and filled and not geom.is_valid:
+        if is_poured and filled and not geom.is_valid:
             repaired = make_valid(geom)
             if repaired.geom_type == "GeometryCollection":
                 repaired = union_all([g for g in repaired.geoms if g.area > 0])
@@ -282,6 +284,31 @@ def _layer_id(row: LogRecord) -> int:
     return int(row.data.get("layerId", key[1] if len(key) > 1 else None))
 
 
+# Only discard known artwork. An incomplete stack is not evidence that a
+# FILL is non-conductive. Use the standard IDs when the layer type is absent.
+_ARTWORK_TYPES = {
+    "TOP_SILK", "BOT_SILK", "TOP_SOLDER_MASK", "BOT_SOLDER_MASK",
+    "TOP_PASTE_MASK", "BOT_PASTE_MASK", "TOP_ASSEMBLY", "BOT_ASSEMBLY",
+    "OUTLINE", "DOCUMENT", "MECHANICAL", "COMPONENT_SHAPE", "COMPONENT_MARKING",
+    "PIN_SOLDERING", "PIN_FLOATING", "COMPONENT_MODEL",
+}
+_ARTWORK_IDS = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 48, 49, 50, 51, 52}
+
+
+def _layer_types(doc: Document) -> dict[int, str]:
+    types = {}
+    for row in doc.of_type("LAYER", "LAYER_PHYS"):
+        if not (kind := row.data.get("layerType")):
+            continue
+        try:
+            layer = _layer_id(row)
+        except (TypeError, ValueError, IndexError):
+            continue  # _stack reports invalid PCB layer records.
+        if row.type == "LAYER" or layer not in types:
+            types[layer] = kind
+    return types
+
+
 def _stack(doc: Document, board: BoardIR) -> list[int]:
     layers = {}
     planes = {}
@@ -345,6 +372,7 @@ class _BoardBuilder:
         self.warnings = self.board.diagnostics
         self.board.rules, self.board.rule_selectors = parse_rules(doc, self.warnings)
         self.layers = _stack(doc, self.board)
+        self.layer_types = {doc.doc_uuid: _layer_types(doc)}
         self.pad_nets = {}
         self.primitive_nets = {}
         self.blinds = {}
@@ -434,7 +462,7 @@ class _BoardBuilder:
                 if shape is not None:
                     hole(shape)
         elif row.type != "FILL" and layer not in self.layers and not (15 <= layer <= 46):
-            # Exclude decorative strokes. Keep non-slot fills on their source layer.
+            # Exclude decorative strokes. FILL is filtered in its source document.
             return
         elif row.type in ("LINE", "ARC"):
             width = pcb_mm(data["width"])
@@ -461,10 +489,19 @@ class _BoardBuilder:
                 copper(shape, [layer])
 
     def _primitives(self, doc: Document, component: PcbComponent | None = None) -> None:
+        # Resolve a footprint's local declarations once across all its instances.
+        if doc.doc_uuid not in self.layer_types:
+            self.layer_types[doc.doc_uuid] = _layer_types(doc)
+        local_types = self.layer_types[doc.doc_uuid]
+        board_types = self.layer_types[self.doc.doc_uuid]
         for row in doc.of_type("PAD", "VIA", "LINE", "ARC", "POLY", "FILL"):
             if row.type == "POLY" and _is_outline(row):
                 continue
             try:
+                if row.type == "FILL" and (layer := row.data.get("layerId")) != 12:
+                    kind = local_types.get(layer) or board_types.get(layer) or row.data.get("layerType")
+                    if kind in _ARTWORK_TYPES or (not kind and layer in _ARTWORK_IDS):
+                        continue
                 self._primitive(row, component)
             except NotImplementedError as exc:
                 self.warnings.append(row.diagnostic("UNSUPPORTED_BEZIER", str(exc)))
@@ -513,7 +550,7 @@ class _BoardBuilder:
             pour = pours[parent]
             for item in fills:
                 try:
-                    width = pcb_mm(item.get("strokeWidth", 0))
+                    width = poured_mm(item.get("strokeWidth", 0))
                     fill = item.get("fill", True)
                     for path in _paths(item["path"]):
                         shape = parse_pcb_path(path, self.warnings, filled=fill, record=row)
