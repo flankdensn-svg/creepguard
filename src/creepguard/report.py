@@ -8,8 +8,7 @@ import math
 import secrets
 from dataclasses import replace
 
-from shapely import union_all
-
+from .air import _net_copper
 from .creep import SlotInput, measure_pair_both_distances
 from .fab import FabProfile, evaluate_slot_effectiveness
 from .log import Document
@@ -55,8 +54,7 @@ def build_slider_payload(board: BoardIR, target: PairTarget, slot: Slot, *,
     x = req.x_groove.required_mm
     if not req.write_allowed or target.layer_id not in (1, 2):
         raise ValueError("unresolved slider target")
-    a, b = (union_all([c.geom for c in board.copper
-                       if c.net_name == net and c.layer_id == target.layer_id])
+    a, b = (_net_copper(board.copper, net, target.layer_id)
             for net in (target.net_a, target.net_b))
     existing = _existing_cuts(board, fab, document)
     protected = document_keep_outs(document) if document else ()
@@ -96,7 +94,7 @@ def build_slider_payload(board: BoardIR, target: PairTarget, slot: Slot, *,
             "layer": target.layer_id, "basis": req.creepage.source_ref,
             "pd": req.x_groove.source_entries[0].row if req.x_groove.source_entries else ""}
     shape = {"axis": _points([slot.start, slot.end]), "width": _um(slot.width_mm),
-             "copper": [_rings(a), _rings(b)]}
+             "copper": [_rings(a.geom), _rings(b.geom)]}
     digest = board_sha256 or hashlib.sha256(
         json.dumps([shape, rule, base, rows], sort_keys=True).encode()).hexdigest()
     return {"v": 1, "hash": digest, "slot": shape, "rule": rule, "base": base, "rows": rows}

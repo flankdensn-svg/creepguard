@@ -10,6 +10,7 @@ import platform
 import secrets
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -197,6 +198,13 @@ def _receipt(path: Path, plan: FixPlan, backup: Path, run: str, now: datetime,
 def apply_fix_plan(epcb2_path: str | Path, plan: FixPlan, *, backup_dir: str | Path | None = None,
                    doc_end_offset: int | None = None, max_ticket: int | None = None) -> Receipt:
     """Only call after authorization. The returned receipt has a unique receipt_path."""
+    return _apply_fix_plan(epcb2_path, plan, backup_dir=backup_dir,
+                           doc_end_offset=doc_end_offset, max_ticket=max_ticket, check_snapshot=None)
+
+
+def _apply_fix_plan(epcb2_path: str | Path, plan: FixPlan, *, backup_dir: str | Path | None,
+                    doc_end_offset: int | None, max_ticket: int | None,
+                    check_snapshot: Callable[[], None] | None) -> Receipt:
     if not plan.writable():
         raise WriteRefused("PLAN_NOT_WRITABLE")
     path = Path(epcb2_path)
@@ -239,7 +247,13 @@ def apply_fix_plan(epcb2_path: str | Path, plan: FixPlan, *, backup_dir: str | P
             validate_receipt(receipt)
             if not _unchanged(tmp, after):
                 raise WriteRefused("TEMP_VERIFY_FAILED")
-            if not _unchanged(backup, plan.board_sha256) or not _unchanged(path, plan.board_sha256):
+            if not _unchanged(backup, plan.board_sha256):
+                raise WriteRefused(STALE_FILE)
+            # Validation can take seconds. Recheck project inputs under the PCB
+            # lock, keeping the source itself as the last check before replace.
+            if check_snapshot is not None:
+                check_snapshot()
+            if not _unchanged(path, plan.board_sha256):
                 raise WriteRefused(STALE_FILE)
             os.replace(tmp, path)
             try:

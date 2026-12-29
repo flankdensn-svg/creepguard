@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
+from itertools import product
 from math import dist, isfinite, inf
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
-from shapely.geometry import LineString, Point
+from shapely import union_all
+from shapely.geometry import LineString, MultiPoint, Point
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
 
 from .log import Diagnostic
-from .model import CopperFeature, XY
 
+if TYPE_CHECKING:
+    from .model import CopperFeature
+
+XY = tuple[float, float]
 Layer: TypeAlias = int | str
 LayerId: TypeAlias = Layer | tuple[Layer, Layer]
 
@@ -43,6 +49,13 @@ class Circle:
 
 
 @dataclass(frozen=True, slots=True)
+class _DrilledCircle(Circle):
+    """The intact outer rim controls external clearance. Surface contact excludes the bore."""
+
+    drill: BaseGeometry | Circle
+
+
+@dataclass(frozen=True, slots=True)
 class Capsule:
     """The segment from start to end swept by a disk of radius_mm."""
 
@@ -62,7 +75,24 @@ class Capsule:
         return LineString([self.start, self.end])
 
 
-Geometry: TypeAlias = BaseGeometry | Circle | Capsule
+@dataclass(frozen=True, slots=True)
+class _NetCopper:
+    """Keep the display/placement polygon separate from the measurement primitives."""
+
+    geom: BaseGeometry
+    polygonal: BaseGeometry
+    circles: tuple[Circle, ...]
+
+
+def _net_copper(copper: Sequence[CopperFeature], net: str, layer: int) -> _NetCopper:
+    features = [c for c in copper if c.net_name == net and c.layer_id == layer and not c.geom.is_empty]
+    geom = union_all([c.geom for c in features])
+    circles = tuple(c.circle for c in features if c.circle is not None)
+    polygonal = union_all([c.geom for c in features if c.circle is None]) if circles else geom
+    return _NetCopper(geom, polygonal, circles)
+
+
+Geometry: TypeAlias = BaseGeometry | Circle | Capsule | _NetCopper
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +120,8 @@ def _attribute_clearance(air: AirMeasurement, copper: Sequence[CopperFeature]) -
                       and not c.geom.is_empty)
         # Several features may share the contact. Prefer a traceable component on ties.
         feature = min(candidates, default=None, key=lambda c: (
-            c.geom.distance(point), not c.source_id, not c.component_ref,
+            max(0.0, dist(xy, c.circle.center) - c.circle.radius_mm) if c.circle else c.geom.distance(point),
+            not c.source_id, not c.component_ref,
             c.component_ref or "", c.source_type, c.source_id))
         if feature and feature.source_id:
             if feature.component_ref:
@@ -122,10 +153,35 @@ def _verdict(lower: float, upper: float, required_mm: float | None) -> str:
     return "UNMEASURED"
 
 
-def _axis_radius(geom: Geometry) -> tuple[BaseGeometry, float]:
+def _axes(geom: Geometry) -> Iterator[tuple[BaseGeometry, float]]:
     if isinstance(geom, (Circle, Capsule)):
-        return geom.axis, geom.radius_mm
-    return geom, 0.0
+        yield geom.axis, geom.radius_mm
+    elif isinstance(geom, _NetCopper):
+        if not geom.polygonal.is_empty:
+            yield geom.polygonal, 0.0
+        # Same-radius disks share one nearest-axis query, including repeated vias.
+        centers = defaultdict(list)
+        for circle in geom.circles:
+            centers[circle.radius_mm].append(circle.center)
+        for radius, points in centers.items():
+            yield Point(points[0]) if len(points) == 1 else MultiPoint(points), radius
+    else:
+        yield geom, 0.0
+
+
+def _contact(a: BaseGeometry, ra: float, b: BaseGeometry, rb: float) -> tuple[float, XY, XY]:
+    if any(g.is_empty or not g.is_valid or g.has_z for g in (a, b)):
+        raise ValueError("expected valid non-empty planar conductors")
+    pa, pb = nearest_points(a, b)
+    p, q = pa.coords[0], pb.coords[0]
+    length = dist(p, q)
+    gap = max(0.0, length - (ra + rb))
+    if length and (ra or rb):
+        # In an overlap, exhibit a single common point on the axis connector.
+        dx, dy = (q[0] - p[0]) / length, (q[1] - p[1]) / length
+        p = q if ra >= length else (p[0] + ra * dx, p[1] + ra * dy)
+        q = p if not gap else (q[0] - rb * dx, q[1] - rb * dy)
+    return gap, p, q
 
 
 def compute_clearance(geom_a: Geometry, geom_b: Geometry, required_mm: float | None = None, *,
@@ -143,20 +199,8 @@ def compute_clearance(geom_a: Geometry, geom_b: Geometry, required_mm: float | N
         return AirMeasurement(layer_id, net_a, net_b, 0.0, inf, None, None,
                               source_a, source_b, "UNMEASURED", (note,))
 
-    a, ra = _axis_radius(geom_a)
-    b, rb = _axis_radius(geom_b)
-    if any(g.is_empty or not g.is_valid or g.has_z for g in (a, b)):
-        raise ValueError("expected valid non-empty planar conductors")
-    pa, pb = nearest_points(a, b)
-    p, q = pa.coords[0], pb.coords[0]
-    length = dist(p, q)
-    gap = max(0.0, length - (ra + rb))
-    if length and (ra or rb):
-        # In an overlap, exhibit a single common point on the axis connector.
-        dx, dy = (q[0] - p[0]) / length, (q[1] - p[1]) / length
-        p = q if ra >= length else (p[0] + ra * dx, p[1] + ra * dy)
-        q = p if not gap else (q[0] - rb * dx, q[1] - rb * dy)
-
+    # Select the true minimum before applying tolerance or testing the rule.
+    gap, p, q = min(_contact(*a, *b) for a, b in product(_axes(geom_a), _axes(geom_b)))
     lower, upper = max(0.0, gap - tol_mm), gap + tol_mm
     return AirMeasurement(layer_id, net_a, net_b, lower, upper, p, q, source_a, source_b,
                           _verdict(lower, upper, required_mm), ())

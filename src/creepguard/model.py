@@ -14,13 +14,13 @@ from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 
+from .air import Circle, XY, _DrilledCircle
 from .log import Diagnostic, Document, LogRecord
 from .reader import LoadedProject
 from .selector import RuleRecord, RuleSelector, parse_rules
 from .units import pcb_mm, poured_mm, sch_mm
 
 Exposure = Literal["EXPOSED", "COVERED", "UNKNOWN"]
-XY = tuple[float, float]
 
 
 @dataclass(slots=True)
@@ -49,6 +49,7 @@ class CopperFeature:
     source_id: str
     source_type: str
     component_ref: str | None = None
+    circle: Circle | None = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -225,44 +226,77 @@ def parse_pcb_path(path: list, diagnostics: list[Diagnostic], *, filled: bool = 
     return None
 
 
-def _pad_shape(spec: dict) -> BaseGeometry:
+def _pad_shape(spec: dict) -> tuple[BaseGeometry, Circle | None]:
     kind = spec.get("padType", spec.get("holeType", spec.get("shape", "ROUND")))
     if kind == "POLYGON":
-        return _path(spec["path"], True)
+        path = spec["path"]
+        geom = _path(path, True)
+        if path[0] == "CIRCLE":
+            return geom, Circle((pcb_mm(path[1]), pcb_mm(path[2])), pcb_mm(path[3]))
+        return geom, None
     w, h = pcb_mm(spec["width"]), pcb_mm(spec["height"])
     if w <= 0 or h <= 0:
         raise ValueError("invalid pad dimensions")
     if kind in ("ROUND", "ELLIPSE"):
-        return affinity.scale(Point(0, 0).buffer(1), w / 2, h / 2, origin=(0, 0))
-    if kind in ("OVAL", "SLOT"):
-        return _rect(w, h, min(w, h) / 2)
-    if kind == "RECT":
-        return _rect(w, h, pcb_mm(spec.get("radius", 0)))
-    raise ValueError(f"unsupported pad {kind!r}")
+        geom = affinity.scale(Point(0, 0).buffer(1), w / 2, h / 2, origin=(0, 0))
+    elif kind in ("OVAL", "SLOT", "RECT"):
+        radius = pcb_mm(spec.get("radius", 0)) if kind == "RECT" else min(w, h) / 2
+        geom = _rect(w, h, radius)
+        if radius < w / 2:
+            return geom, None
+    else:
+        raise ValueError(f"unsupported pad {kind!r}")
+    return geom, Circle((0, 0), w / 2) if spec["width"] == spec["height"] else None
+
+
+def _place_circle(circle: Circle, place: Callable[[BaseGeometry], BaseGeometry]) -> Circle:
+    center = place(circle.axis).coords[0]
+    if isinstance(circle, _DrilledCircle):
+        drill = circle.drill
+        bore = _place_circle(drill, place) if isinstance(drill, Circle) else place(drill)
+        return _DrilledCircle(center, circle.radius_mm, bore)
+    return Circle(center, circle.radius_mm)
 
 
 def _center(data: dict) -> XY:
     return pcb_mm(data.get("centerX", data.get("x", 0))), pcb_mm(data.get("centerY", data.get("y", 0)))
 
 
-def _pad(data: dict) -> tuple[BaseGeometry | None, BaseGeometry | None]:
-    """Return copper and, independently, the non-plated cutout."""
+def _pad(data: dict) -> tuple[BaseGeometry | None, BaseGeometry | None, Circle | None]:
+    """Return copper, any non-plated cutout and an intact circular rim if present."""
     x, y = _center(data)
     angle = data.get("padAngle", data.get("angle", 0))
+
+    def place(geom: BaseGeometry) -> BaseGeometry:
+        return affinity.translate(_rotate(geom, angle), x, y)
+
+    def place_drill(geom: BaseGeometry) -> BaseGeometry:
+        local = _rotate(geom, data.get("relativeAngle", 0))
+        return place(affinity.translate(local, pcb_mm(data.get("padOffsetX", 0)),
+                                        pcb_mm(data.get("padOffsetY", 0))))
+
     spec = data.get("hole")
-    drill = None
+    drill = bore = None
     if spec and (spec.get("width") or spec.get("height")):
-        local = _rotate(_pad_shape(spec), data.get("relativeAngle", 0))
-        local = affinity.translate(local, pcb_mm(data.get("padOffsetX", 0)),
-                                   pcb_mm(data.get("padOffsetY", 0)))
-        drill = affinity.translate(_rotate(local, angle), x, y)
+        shape, disk = _pad_shape(spec)
+        drill = place_drill(shape)
+        bore = _place_circle(disk, place_drill) if disk else drill
     pad = data.get("defaultPad")
     copper = None
+    circle = None
     if pad and (pad.get("padType") == "POLYGON" or pad.get("width") or pad.get("height")):
-        copper = affinity.translate(_rotate(_pad_shape(pad), angle), x, y)
+        shape, disk = _pad_shape(pad)
+        copper = place(shape)
+        if disk:
+            circle = _place_circle(disk, place)
         if drill is not None:
+            if circle:
+                inside = (math.dist(circle.center, bore.center) + bore.radius_mm < circle.radius_mm
+                          if isinstance(bore, Circle) else copper.contains_properly(drill))
+                # A drill breaking the rim leaves a noncircular conductor.
+                circle = _DrilledCircle(circle.center, circle.radius_mm, bore) if inside else None
             copper = copper.difference(drill)
-    return copper, drill if data.get("plated") is False else None
+    return copper, drill if data.get("plated") is False else None, circle
 
 
 def _attributes(doc: Document) -> dict[str, dict]:
@@ -432,10 +466,12 @@ class _BoardBuilder:
         def place(geom: BaseGeometry) -> BaseGeometry:
             return component.place(geom) if component else geom
 
-        def copper(geom: BaseGeometry, layers: list[int]) -> None:
+        def copper(geom: BaseGeometry, layers: list[int], circle: Circle | None = None) -> None:
             if geom.is_empty:
                 return
             placed = place(geom)
+            if circle and component:
+                circle = _place_circle(circle, place)
             net = self._net(row, component)
             for local in layers:
                 if local in (data.get("unusedInnerLayers") or []):
@@ -443,23 +479,26 @@ class _BoardBuilder:
                 absolute = local
                 if component and component.layer_id == 2 and local in self.layers:
                     absolute = self.layers[-1 - self.layers.index(local)]
-                self.board.copper.append(CopperFeature(
-                    absolute, net, placed, _exposure(data, local), source_id, row.type, ref))
+                feature = CopperFeature(
+                    absolute, net, placed, _exposure(data, local), source_id, row.type, ref)
+                feature.circle = circle
+                self.board.copper.append(feature)
 
         def hole(geom: BaseGeometry) -> None:
             self.board.holes.append(HoleFeature(place(geom), source_id, row.type, ref))
 
         if row.type == "PAD":
-            metal, cut = _pad(data)
+            metal, cut, circle = _pad(data)
             if cut is not None:
                 hole(cut)
             if metal is not None:
-                copper(metal, self.layers if layer == 12 else [layer])
+                copper(metal, self.layers if layer == 12 else [layer], circle)
         elif row.type == "VIA":
             diameter = pcb_mm(data["viaDiameter"])
             if diameter <= 0:
                 raise ValueError("nonpositive via diameter")
-            copper(Point(_center(data)).buffer(diameter / 2), self._via_layers(row))
+            circle = Circle(_center(data), diameter / 2)
+            copper(circle.axis.buffer(circle.radius_mm), self._via_layers(row), circle)
         elif row.type == "FILL" and layer == 12:
             if data.get("fillStyle") != "SOLID":
                 self.warnings.append(row.diagnostic("INVALID_SLOT", "non-solid layer 12 fill"))
@@ -488,12 +527,15 @@ class _BoardBuilder:
                 shape = parse_pcb_path(path, self.warnings, filled=filled, record=row)
                 if shape is None:
                     continue
+                circle = None
                 if not filled:
                     width = pcb_mm(data["width"])
                     if width <= 0:
                         raise ValueError("nonpositive stroke width")
                     shape = shape.buffer(width / 2)
-                copper(shape, [layer])
+                elif path[0] == "CIRCLE":
+                    circle = Circle((pcb_mm(path[1]), pcb_mm(path[2])), pcb_mm(path[3]))
+                copper(shape, [layer], circle)
 
     def _primitives(self, doc: Document, component: PcbComponent | None = None) -> None:
         # Resolve a footprint's local declarations once across all its instances.
@@ -598,9 +640,13 @@ class _BoardBuilder:
                                 "POURED_OUT_OF_PARENT",
                                 f"parent POUR {parent!r}, outside {', '.join(outside)} "
                                 f"(tolerance {_POURED_TOL_MM} mm), POURED bounds_mm=({bounds})"))
-                        self.board.copper.append(CopperFeature(
+                        feature = CopperFeature(
                             pour.layer_id, pour.net_name, shape, _exposure(item, pour.layer_id),
-                            row.normalized_id, "POURED"))
+                            row.normalized_id, "POURED")
+                        if fill and path[0] == "CIRCLE":
+                            feature.circle = Circle((poured_mm(path[1]), poured_mm(path[2])),
+                                                    poured_mm(path[3]) + max(0, width) / 2)
+                        self.board.copper.append(feature)
                 except _GEOMETRY_ERRORS as exc:
                     self.warnings.append(row.diagnostic("INVALID_POURED", str(exc)))
         for missing in sorted(pours.keys() - self.board.poured_ids):

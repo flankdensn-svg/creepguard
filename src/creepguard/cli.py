@@ -127,10 +127,18 @@ class Assessment:
                         fab=self.fab, document=self.doc)
 
     def check_snapshot(self):
-        from .reader import load_project
+        from .reader import _local_sources, _tree_hash
 
-        if (load_project(self.project.source_path).sha256 != self.project.sha256
-                or (_digest(self.config) if self.config.exists() else None) != self.config_sha):
+        # Hash the same source set as load_project, including added/removed files.
+        # Do not parse potentially half-written input during the commit check.
+        path = self.project.source_path
+        try:
+            project_sha = (_tree_hash(_local_sources(project_root(path)))
+                           if self.project.project_kind == "eprj3" else _digest(path))
+            config_sha = _digest(self.config) if self.config.exists() else None
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise OperationError("STALE_FILE") from exc
+        if project_sha != self.project.sha256 or config_sha != self.config_sha:
             raise OperationError("STALE_FILE")
 
 
@@ -175,9 +183,7 @@ def _targets(board, domains, cfg, blocks):
 
 
 def _measure(board, targets, doc, fab, codes):
-    from shapely import union_all
-
-    from .air import _attribute_clearance, compute_clearance
+    from .air import _attribute_clearance, _net_copper, compute_clearance
     from .creep import measure_pair_both_distances
     from .plan import _existing_cuts
     from .report import _metric
@@ -187,9 +193,7 @@ def _measure(board, targets, doc, fab, codes):
     findings, details = [], []
     for t in targets:
         req = t.thresholds
-        a, b = (union_all([c.geom for c in board.copper
-                           if c.net_name == net and c.layer_id == t.layer_id])
-                for net in (t.net_a, t.net_b))
+        a, b = (_net_copper(board.copper, net, t.layer_id) for net in (t.net_a, t.net_b))
         labels = dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, tol_mm=t.air_tol_mm)
         for r in (req.creepage, req.clearance, req.x_groove):
             codes.extend(d.code for d in r.diagnostics)
@@ -301,7 +305,7 @@ def preview(a: Assessment, plan: FixPlan | None):
 
 
 def apply(a: Assessment, plan: FixPlan, *, out_dir=None):
-    from .write import apply_fix_plan
+    from .write import _apply_fix_plan
 
     _writable_project(a.project.source_path)
     if a.source is None or a.source.suffix.lower() != ".epcb2" or not plan.writable():
@@ -309,8 +313,9 @@ def apply(a: Assessment, plan: FixPlan, *, out_dir=None):
     if a.source.resolve().parent != project_root(a.project.source_path).resolve() / "pcb":
         raise OperationError("INVALID_SOURCE")
     a.check_snapshot()
-    receipt = apply_fix_plan(a.source, plan, backup_dir=out_dir,
-                             doc_end_offset=a.doc.end_offset, max_ticket=a.doc.max_ticket)
+    receipt = _apply_fix_plan(a.source, plan, backup_dir=out_dir,
+                              doc_end_offset=a.doc.end_offset, max_ticket=a.doc.max_ticket,
+                              check_snapshot=a.check_snapshot)
     return receipt, result("PASS", status="APPLIED", receiptId=receipt.run_id,
                            receipt=str(receipt.receipt_path), planId=plan.plan_id,
                            before_sha256=receipt.before_sha256, after_sha256=receipt.after_sha256)

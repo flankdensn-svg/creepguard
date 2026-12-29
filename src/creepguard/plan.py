@@ -21,12 +21,12 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
 
-from .air import AirMeasurement, _attribute_clearance, compute_clearance
-from .creep import CreepMeasurement, SlotInput, measure_pair_both_distances
+from .air import AirMeasurement, _NetCopper, _attribute_clearance, _net_copper, compute_clearance
+from .creep import CreepMeasurement, SlotInput, _measure_creepage_modes
 from .domain import UNKNOWN_DOMAIN
 from .fab import FabProfile, evaluate_slot_effectiveness
 from .log import Diagnostic, Document
-from .model import BoardIR, XY, parse_pcb_path
+from .model import BoardIR, CopperFeature, XY, parse_pcb_path
 from .rules import RULE_UNVERIFIED, SPEC_UNCONFIRMED, PairThresholds, trace_pair_thresholds
 from .selector import UNRESOLVED, resolve_creepage
 from .units import pcb_mm
@@ -233,8 +233,12 @@ class _Obstacles:
                  existing: Iterable[SlotInput] = ()):
         self.fab = fab
         self.outline = board.outline
-        self.copper = STRtree([f.geom for f in board.copper])
-        self.features = board.copper
+        # Index axes by radius so a slot near a disk cannot slip through a chord.
+        groups = defaultdict(list)
+        for feature in board.copper:
+            groups[feature.circle.radius_mm if feature.circle else 0.0].append(feature)
+        self.copper = [(radius, STRtree([f.circle.axis if f.circle else f.geom for f in features]),
+                        features) for radius, features in groups.items()]
         self.holes = board.holes
         # Only document-matched round slots have exact axes. Never substitute
         # the inscribed disk used for creepage credit for an actual hole.
@@ -263,8 +267,18 @@ class _Obstacles:
                     self.pour_ids.append(pour.source_id)
         self.pours = STRtree(pours)
 
+    def _nearest_copper(self, axis: LineString) -> tuple[float, CopperFeature | None]:
+        distance, nearest = math.inf, None
+        for radius, index, features in self.copper:
+            i = index.nearest(axis)
+            gap = max(0.0, axis.distance(index.geometries[i]) - radius)
+            if gap < distance:
+                distance, nearest = gap, features[i]
+        return distance, nearest
+
     def copper_margin(self, axis: LineString, radius: float) -> float:
-        return _distance(self.copper, axis) - (radius + self.fab.default_copper_to_slot_mm)
+        distance, _ = self._nearest_copper(axis)
+        return distance - (radius + self.fab.default_copper_to_slot_mm)
 
     def check(self, slots: tuple[Slot, ...]) -> set[str]:
         if self.blocks:
@@ -283,8 +297,8 @@ class _Obstacles:
             axis = slot.axis
             extra = fab.slot_width_tol_mm / 2 + fab.position_err_mm
             radius = slot.sweep_radius(fab)
-            if self.copper_margin(axis, radius) < 0:
-                feature = self.features[self.copper.nearest(axis)]
+            distance, feature = self._nearest_copper(axis)
+            if distance < radius + fab.default_copper_to_slot_mm:
                 reject(COPPER_HIT, f"copper:L{feature.layer_id}:{feature.source_id} ({feature.net_name})")
             if _distance(self.pours, axis) <= radius:
                 reject(REPOUR_REQUIRED, f"pour:{self.pour_ids[self.pours.nearest(axis)]}")
@@ -357,20 +371,15 @@ def _existing_cuts(board: BoardIR, fab: FabProfile, doc: Document | None) -> lis
 @dataclass(frozen=True, slots=True)
 class _Pair:
     target: PairTarget
-    a: BaseGeometry
-    b: BaseGeometry
+    a: _NetCopper
+    b: _NetCopper
     air: AirMeasurement
-
-    def labels(self) -> dict:
-        t = self.target
-        return dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, tol_mm=t.air_tol_mm,
-                    source_a=self.air.source_a, source_b=self.air.source_b)
 
     def suggestion(self) -> ShiftSuggestion:
         air = self.air
         a, b = air.point_a, air.point_b
         if a == b:
-            a, b = self.a.centroid.coords[0], self.b.centroid.coords[0]
+            a, b = self.a.geom.centroid.coords[0], self.b.geom.centroid.coords[0]
         d = math.dist(a, b)
         direction = ((b[0] - a[0]) / d, (b[1] - a[1]) / d) if d else None
         return ShiftSuggestion(air.net_a, air.net_b, direction,
@@ -417,10 +426,11 @@ def _measure(board: BoardIR, pairs: list[_Pair], existing: list[SlotInput],
     nominal, worst, margins = [], [], []
     for pair in pairs:
         req = pair.target.thresholds
-        air, n, w = measure_pair_both_distances(
+        air = pair.air
+        n, w = _measure_creepage_modes(
             pair.a, pair.b, board.outline, cuts, req.x_groove.required_mm,
-            required_clearance_mm=req.clearance.required_mm,
-            required_creepage_mm=req.creepage.required_mm, **pair.labels())
+            required_creepage_mm=req.creepage.required_mm, layer_id=air.layer_id,
+            net_a=air.net_a, net_b=air.net_b)
         nominal.append(PairCheck(air, n))
         worst.append(PairCheck(air, w))
         margins.append(min(air.lower_mm - req.clearance.required_mm,
@@ -439,10 +449,11 @@ def _candidates(pair: _Pair, path: tuple[XY, ...], widths: tuple[float, ...]) ->
         u, v = (b[0] - a[0]) / d, (b[1] - a[1]) / d
         # A shortest path between parallel pads often starts at one corner.
         # Include the symmetric cut about the pads' projected centres.
-        centres = [g.centroid.coords[0] for g in (pair.a, pair.b)]
+        shapes = pair.a.geom, pair.b.geom
+        centres = [g.centroid.coords[0] for g in shapes]
         offset = sum((cy - y) * u - (cx - x) * v for cx, cy in centres) / 2
         span = max(abs(v) * (g.bounds[2] - g.bounds[0]) +
-                   abs(u) * (g.bounds[3] - g.bounds[1]) for g in (pair.a, pair.b))
+                   abs(u) * (g.bounds[3] - g.bounds[1]) for g in shapes)
         reach = math.sqrt(max(0.0, req**2 - d**2))
         lengths = dict.fromkeys((max(0.5, span + reach), req, max(0.5, req / 2), 1.0))
         variants = [(0, 0, 0), (0.25, 0, 0), (-0.25, 0, 0), (0, 0, 15), (0, 0, -15)]
@@ -533,10 +544,8 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
             return result("REFUSED", ["UNSUPPORTED_LAYER"])
         if not t.net_a or not t.net_b or t.net_a == t.net_b or UNKNOWN_DOMAIN in (t.net_a, t.net_b):
             return result("REFUSED", [UNKNOWN_DOMAIN])
-        a, b = (union_all([c.geom for c in board.copper
-                           if c.net_name == net and c.layer_id == t.layer_id])
-                for net in (t.net_a, t.net_b))
-        if a.is_empty or b.is_empty:
+        a, b = (_net_copper(board.copper, net, t.layer_id) for net in (t.net_a, t.net_b))
+        if a.geom.is_empty or b.geom.is_empty:
             return result("REFUSED", ["MISSING_CONDUCTOR"])
         required = t.thresholds.clearance.required_mm
         # Cuts never alter the copper. Resolve the contacts once for the entire search.

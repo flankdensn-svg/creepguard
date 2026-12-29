@@ -20,7 +20,8 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
 
 from .air import (
-    AirMeasurement, Capsule, Circle, Geometry, LayerId, _cross_layer, _verdict, compute_clearance,
+    AirMeasurement, Capsule, Circle, Geometry, LayerId, _DrilledCircle, _NetCopper,
+    _cross_layer, _verdict, compute_clearance,
 )
 from .fab import FabProfile, evaluate_slot_effectiveness
 from .log import Diagnostic
@@ -103,13 +104,24 @@ def _sweep(axis: BaseGeometry, radius: float, n: int, outer: bool) -> Polygon:
 
 def _bounds(geom: Geometry, n: int, shrink: float = 0.0) -> tuple[BaseGeometry, BaseGeometry]:
     """Inner then outer set. Erode the analytic radii before polygonization."""
+    if isinstance(geom, _NetCopper):
+        if not geom.circles:
+            return geom.polygonal, geom.polygonal
+        # Union preserves inclusion. Never use the display polygons as outer bounds.
+        inner, outer = zip(*(_bounds(disk, n) for disk in geom.circles))
+        return union_all([geom.polygonal, *inner]), union_all([geom.polygonal, *outer])
     if isinstance(geom, (Circle, Capsule)):
         axis = geom.axis
         radius = max(0.0, geom.radius_mm - shrink)
         if not radius:
             core = Polygon() if shrink else axis
             return core, core
-        return _sweep(axis, radius, n, False), _sweep(axis, radius, n, True)
+        inner, outer = _sweep(axis, radius, n, False), _sweep(axis, radius, n, True)
+        if isinstance(geom, _DrilledCircle):
+            # Subtraction reverses the inclusion order for the drill.
+            drill_i, drill_o = _bounds(geom.drill, n)
+            return inner.difference(drill_o), outer.difference(drill_i)
+        return inner, outer
     if not shrink:
         return geom, geom
     if isinstance(geom, Polygon) and geom.equals(geom.convex_hull):
@@ -378,6 +390,10 @@ def _crossed(path: _Route, slots: Iterable[SlotInput]) -> tuple[str, ...]:
 
 
 def _validate(geom: Geometry, *, area: bool = False) -> None:
+    if isinstance(geom, _NetCopper):
+        if area:
+            raise ValueError("net copper is only valid as a terminal")
+        geom = geom.geom
     if isinstance(geom, (Circle, Capsule)):
         if area and not geom.radius_mm:
             raise ValueError("an outline or cut must have positive area")
@@ -442,6 +458,24 @@ def evaluate_creepage_envelope(
     )
 
 
+def _measure_creepage_modes(
+    geom_a: Geometry, geom_b: Geometry, outline: Geometry, slots: Iterable[SlotInput],
+    x_groove_mm: float, *,
+    required_creepage_mm: float | None = None, layer_id: LayerId = 1,
+    net_a: str = "", net_b: str = "", max_interval_mm: float = 0.05, max_segments: int = 256,
+) -> tuple[CreepMeasurement, CreepMeasurement]:
+    slots = tuple(slots)
+
+    def measure(mode: Mode) -> CreepMeasurement:
+        return evaluate_creepage_envelope(
+            geom_a, geom_b, outline, slots, x_groove_mm, required_creepage_mm, mode=mode,
+            layer_id=layer_id, net_a=net_a, net_b=net_b,
+            max_interval_mm=max_interval_mm, max_segments=max_segments,
+        )
+
+    return measure("nominal"), measure("worst_case")
+
+
 def measure_pair_both_distances(
     geom_a: Geometry, geom_b: Geometry, outline: Geometry, slots: Iterable[SlotInput] = (),
     x_groove_mm: float = 1.0, *, required_clearance_mm: float | None = None,
@@ -453,13 +487,8 @@ def measure_pair_both_distances(
     air = compute_clearance(geom_a, geom_b, required_clearance_mm, layer_id=layer_id,
                             net_a=net_a, net_b=net_b, source_a=source_a, source_b=source_b,
                             tol_mm=tol_mm)
-    slots = tuple(slots)
-
-    def measure(mode: Mode) -> CreepMeasurement:
-        return evaluate_creepage_envelope(
-            geom_a, geom_b, outline, slots, x_groove_mm, required_creepage_mm, mode=mode,
-            layer_id=layer_id, net_a=net_a, net_b=net_b,
-            max_interval_mm=max_interval_mm, max_segments=max_segments,
-        )
-
-    return air, measure("nominal"), measure("worst_case")
+    nominal, worst = _measure_creepage_modes(
+        geom_a, geom_b, outline, slots, x_groove_mm, required_creepage_mm=required_creepage_mm,
+        layer_id=layer_id, net_a=net_a, net_b=net_b,
+        max_interval_mm=max_interval_mm, max_segments=max_segments)
+    return air, nominal, worst
