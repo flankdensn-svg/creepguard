@@ -13,11 +13,13 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from itertools import pairwise
 
 from shapely import STRtree, union_all
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import nearest_points
 
 from .air import AirMeasurement, _attribute_clearance, compute_clearance
 from .creep import CreepMeasurement, SlotInput, measure_pair_both_distances
@@ -41,6 +43,7 @@ UNVERIFIED_PLANE = "UNVERIFIED_PLANE"
 
 BEAM_WIDTH = 4
 MAX_SLOTS = 3
+_TOP_PLANS = 3
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -157,6 +160,7 @@ class FixPlan:
     board_uuid: str = ""
     rules_snapshot: dict = field(default_factory=dict)
     before_nominal: tuple[PairCheck, ...] = ()
+    alternatives: tuple[dict, ...] = ()
 
     def writable(self) -> bool:
         targets = self.rules_snapshot.get("targets", [])
@@ -209,14 +213,33 @@ def _distance(index: STRtree, axis: LineString) -> float:
     return axis.distance(index.geometries[index.nearest(axis)]) if len(index) else math.inf
 
 
+def _web_fails(axis: LineString, other: BaseGeometry, limit: float, *, distance=None) -> bool:
+    # Near equality, compare the decimal contact coordinates (e.g. 4.8 - 3).
+    # The refinement threshold never serves as a tolerance on the web itself.
+    if distance is None:
+        distance = axis.distance(other)
+    if not math.isclose(distance, limit, rel_tol=1e-12):
+        return distance < limit
+    a, b = nearest_points(axis, other)
+    squared = sum((Decimal(str(x)) - Decimal(str(y))) ** 2
+                  for x, y in zip(a.coords[0], b.coords[0]))
+    return squared < Decimal(str(limit)) ** 2
+
+
 class _Obstacles:
     """Keep exact capsule distances for all limits, even at rounded tips."""
 
-    def __init__(self, board: BoardIR, fab: FabProfile, keep_outs: Iterable[BaseGeometry]):
+    def __init__(self, board: BoardIR, fab: FabProfile, keep_outs: Iterable[BaseGeometry],
+                 existing: Iterable[SlotInput] = ()):
         self.fab = fab
         self.outline = board.outline
         self.copper = STRtree([f.geom for f in board.copper])
-        self.holes = [h.geom for h in board.holes]
+        self.features = board.copper
+        self.holes = board.holes
+        # Only document-matched round slots have exact axes. Never substitute
+        # the inscribed disk used for creepage credit for an actual hole.
+        self.round_slots = {s.slot_id: s for s in existing if isinstance(s.geom, LineString)}
+        self.blocked_by = defaultdict(set)
         self.blocks = _board_blocks(board, fab)
         protected = list(keep_outs)
         parts = defaultdict(list)
@@ -228,6 +251,7 @@ class _Obstacles:
         protected.extend(union_all(shapes).convex_hull for shapes in parts.values())
         self.protected = STRtree(protected)
         pours = []
+        self.pour_ids = []
         for pour in board.pours:
             path = pour.path
             for ring in path if path and isinstance(path[0], list) else [path]:
@@ -236,13 +260,22 @@ class _Obstacles:
                     self.blocks.add(REPOUR_REQUIRED)
                 else:
                     pours.append(polygon)
+                    self.pour_ids.append(pour.source_id)
         self.pours = STRtree(pours)
+
+    def copper_margin(self, axis: LineString, radius: float) -> float:
+        return _distance(self.copper, axis) - (radius + self.fab.default_copper_to_slot_mm)
 
     def check(self, slots: tuple[Slot, ...]) -> set[str]:
         if self.blocks:
             return set(self.blocks)
         fab = self.fab
         codes = set()
+
+        def reject(code, source):
+            codes.add(code)
+            self.blocked_by[code].add(source)
+
         axes = []
         for slot in slots:
             if slot.width_mm < fab.min_slot_width_mm:
@@ -250,33 +283,47 @@ class _Obstacles:
             axis = slot.axis
             extra = fab.slot_width_tol_mm / 2 + fab.position_err_mm
             radius = slot.sweep_radius(fab)
-            if _distance(self.copper, axis) < radius + fab.default_copper_to_slot_mm:
-                codes.add(COPPER_HIT)
+            if self.copper_margin(axis, radius) < 0:
+                feature = self.features[self.copper.nearest(axis)]
+                reject(COPPER_HIT, f"copper:L{feature.layer_id}:{feature.source_id} ({feature.net_name})")
             if _distance(self.pours, axis) <= radius:
-                codes.add(REPOUR_REQUIRED)
+                reject(REPOUR_REQUIRED, f"pour:{self.pour_ids[self.pours.nearest(axis)]}")
             if _distance(self.protected, axis) <= radius:
                 codes.add(KEEP_OUT)
             if (not self.outline.covers(axis)
                     or axis.distance(self.outline.exterior) < radius + fab.min_edge_bridge_mm):
-                codes.add(WEB_FAIL)
+                reject(WEB_FAIL, "board edge:exterior")
             for hole in self.holes:
-                gap = axis.distance(hole) - radius - extra
-                if gap <= 0:
-                    codes.add(KEEP_OUT)
-                if gap < fab.min_slot_web_mm:
-                    codes.add(WEB_FAIL)
-            if any(axis.distance(ring) < radius + fab.min_slot_web_mm for ring in self.outline.interiors):
-                codes.add(WEB_FAIL)
-            for other, r in axes:
-                if axis.distance(other) < radius + r + fab.min_slot_web_mm:
-                    codes.add(WEB_FAIL)
+                cut = self.round_slots.get(hole.source_id)
+                # Both cutters can move towards the web. Compare the full
+                # threshold once, without subtractive rounding at equality.
+                if cut is not None and not hole.component_ref:
+                    other = cut.geom
+                    other_radius = cut.nominal_width_mm / 2 + extra
+                else:
+                    other = hole.geom
+                    other_radius = extra
+                distance = axis.distance(other)
+                source = f"hole:{hole.source_type}:{hole.source_id}"
+                if distance <= radius + other_radius:
+                    reject(KEEP_OUT, source)
+                limit = math.fsum((radius, other_radius, fab.min_slot_web_mm))
+                if _web_fails(axis, other, limit, distance=distance):
+                    reject(WEB_FAIL, source)
+            for i, ring in enumerate(self.outline.interiors, 1):
+                if _web_fails(axis, ring, radius + fab.min_slot_web_mm):
+                    reject(WEB_FAIL, f"board edge:interior-{i}")
+            for i, (other, r) in enumerate(axes, 1):
+                limit = math.fsum((radius, r, fab.min_slot_web_mm))
+                if _web_fails(axis, other, limit):
+                    reject(WEB_FAIL, f"new-{i}/new-{len(axes) + 1}")
             axes.append((axis, radius))
         if not codes:
             # Circumscribe the rounded caps so polygonization cannot hide a severed web.
             cuts = [axis.buffer(r / math.cos(math.pi / 128), quad_segs=32) for axis, r in axes]
-            remaining = self.outline.difference(union_all([*self.holes, *cuts]))
+            remaining = self.outline.difference(union_all([h.geom for h in self.holes] + cuts))
             if remaining.is_empty or not isinstance(remaining, Polygon) or not remaining.is_valid:
-                codes.add(WEB_FAIL)
+                reject(WEB_FAIL, "board connectivity")
         return codes
 
 
@@ -341,13 +388,26 @@ class _Batch:
     def passed(self) -> bool:
         return all(p.passed for p in (*self.nominal, *self.worst))
 
+    @staticmethod
+    def rank_key(slots: tuple[Slot, ...], margin: float) -> tuple:
+        return (-margin, len(slots), sum(s.area_mm2 for s in slots), slots)
+
     def rank(self) -> tuple:
-        return (-min(self.margins), len(self.slots), sum(s.area_mm2 for s in self.slots), self.slots)
+        return self.rank_key(self.slots, min(self.margins))
 
     def beam_rank(self) -> tuple:
         # Equal bottlenecks are common on repeated channels. Prefer progress
         # on the next-worst pair before breaking a partial tie on area.
         return (tuple(-m for m in sorted(self.margins)), *self.rank()[1:])
+
+    def summary(self, rank: int, obstacles: _Obstacles) -> dict:
+        return dict(rank=rank, selected=rank == 1, slot_count=len(self.slots),
+                    slots=[asdict(s) for s in self.slots],
+                    total_area_mm2=sum(s.area_mm2 for s in self.slots),
+                    min_worst_margin_mm=min(self.margins),
+                    min_copper_margin_mm=min(
+                        obstacles.copper_margin(s.axis, s.sweep_radius(obstacles.fab))
+                        for s in self.slots))
 
 
 def _measure(board: BoardIR, pairs: list[_Pair], existing: list[SlotInput],
@@ -432,12 +492,14 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
     notes = []
     before = _Batch((), (), (), ())
 
-    def result(status: str, codes=(), *, chosen=None, suggestions=(), comparisons=()) -> FixPlan:
+    def result(status: str, codes=(), *, chosen=None, suggestions=(), comparisons=(),
+               alternatives=()) -> FixPlan:
         slots = chosen.slots if chosen else ()
         return FixPlan(compute_plan_id(board_sha256, board.board_uuid, slots, rules), board_sha256,
                        status, slots, before.worst, chosen.nominal if chosen else (),
                        chosen.worst if chosen else (), tuple(comparisons), tuple(dict.fromkeys(codes)),
-                       tuple(suggestions), tuple(notes), board.board_uuid, rules, before.nominal)
+                       tuple(suggestions), tuple(notes), board.board_uuid, rules, before.nominal,
+                       alternatives=alternatives)
 
     # Malformed records can be dropped during parsing, before per-pair selection.
     notes.extend(d for d in board.diagnostics if d.code == UNRESOLVED)
@@ -497,10 +559,10 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
             keep_outs = (*keep_outs, *document_keep_outs(document))
         except ValueError:
             return result("REFUSED", [KEEP_OUT])
-    obstacles = _Obstacles(board, fab, keep_outs)
+    existing = _existing_cuts(board, fab, document)
+    obstacles = _Obstacles(board, fab, keep_outs, existing)
     if obstacles.blocks:
         return result("REFUSED", sorted(obstacles.blocks))
-    existing = _existing_cuts(board, fab, document)
     before = _measure(board, pairs, existing, fab, ())
     if before.passed:
         return result("NO_CHANGE", chosen=before)
@@ -514,7 +576,7 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
     rejected = Counter()
     seen = set()
     beam = [before]
-    best = None
+    finalists = []
     for _ in range(MAX_SLOTS):
         children = []
         for batch in beam:
@@ -526,9 +588,12 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                 if slots in seen:
                     continue
                 seen.add(slots)
-                if (best and min(best.margins) >= air_bound
-                        and sum(s.area_mm2 for s in slots) > best.rank()[2]):
-                    continue
+                # Air cannot improve. Prune only when even this optimistic
+                # rank cannot displace the last of three passing batches.
+                if len(finalists) == _TOP_PLANS:
+                    bound = _Batch.rank_key(slots, air_bound)
+                    if bound >= finalists[-1].rank():
+                        continue
                 codes = obstacles.check(slots)
                 if codes:
                     rejected.update(codes)
@@ -541,21 +606,27 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                     rejected["UNMEASURED"] += 1
                     continue
                 if trial.passed:
-                    if best is None or trial.rank() < best.rank():
-                        best = trial
+                    finalists.append(trial)
+                    finalists.sort(key=_Batch.rank)
+                    del finalists[_TOP_PLANS:]
                 else:
                     children.append(trial)
-        # No deeper batch can improve on the independent air margin at equal cost.
-        if not children or (best and min(best.margins) >= air_bound):
+        # At equal margin, all deeper batches lose on slot count.
+        if not children or (len(finalists) == _TOP_PLANS and min(finalists[-1].margins) >= air_bound):
             break
         beam = sorted(children, key=_Batch.beam_rank)[:BEAM_WIDTH]
-    notes.extend(Diagnostic(code, f"{count} rejected batches") for code, count in sorted(rejected.items()))
-    if best is None:
+    for code, count in sorted(rejected.items()):
+        sources = ", ".join(sorted(obstacles.blocked_by[code]))
+        detail = f"  blocked_by={sources}" if sources else ""
+        notes.append(Diagnostic(code, f"{count} rejected batches{detail}", sources))
+    if not finalists:
         notes.append(Diagnostic(SEARCH_LIMIT, "bounded search exhausted, feasibility unknown"))
         return result("REFUSED", [SEARCH_LIMIT, *sorted(rejected)])
+    best = finalists[0]
     comparisons = []
     for i, slot in enumerate(best.slots):
         remaining = best.slots[:i] + best.slots[i+1:]
         alt = _measure(board, pairs, existing, fab, remaining) if remaining else before
         comparisons.append(Counterfactual(slot, alt.nominal, alt.worst))
-    return result("PLANNED", chosen=best, comparisons=comparisons)
+    alternatives = tuple(batch.summary(i, obstacles) for i, batch in enumerate(finalists, 1))
+    return result("PLANNED", chosen=best, comparisons=comparisons, alternatives=alternatives)

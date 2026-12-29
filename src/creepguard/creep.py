@@ -63,6 +63,7 @@ class CreepMeasurement:
     effective_slot_ids: tuple[str, ...]
     state: str
     diagnostics: tuple[Diagnostic, ...]
+    detoured_slot_ids: tuple[str, ...] = ()
 
 
 class _Route(NamedTuple):
@@ -309,8 +310,9 @@ def _solve(outline: BaseGeometry, a: BaseGeometry, b: BaseGeometry,
 
 def _envelope(a: Geometry, b: Geometry, outline: Geometry, cuts: list[tuple[Geometry, float]],
               max_interval_mm: float, max_segments: int,
-              notes: list[Diagnostic]) -> tuple[float, _Route]:
+              notes: list[Diagnostic]) -> tuple[float, _Route, list[BaseGeometry]]:
     lower, best = 0.0, _NO_PATH
+    best_holes = []
     n = 32
     while True:
         ai, ao = _bounds(a, n)
@@ -322,27 +324,40 @@ def _envelope(a: Geometry, b: Geometry, outline: Geometry, cuts: list[tuple[Geom
         relaxed = _solve(board_o, ao, bo, [inner for inner, _ in holes])
         if relaxed is None:
             notes.append(Diagnostic("NO_SURFACE_PATH", "missing terminal contact or unresolved path"))
-            return 0.0, _NO_PATH
+            return 0.0, _NO_PATH, []
         if not relaxed.points:
             notes.append(Diagnostic("DISCONNECTED_BOARD", "terminals on separate board pieces"))
-            return inf, _NO_PATH
+            return inf, _NO_PATH, []
+        outer_holes = [outer for _, outer in holes]
         if ai is ao and bi is bo and board_i is board_o and all(i is o for i, o in holes):
-            return relaxed.length, relaxed
-        strict = _solve(board_i, ai, bi, [outer for _, outer in holes])
+            return relaxed.length, relaxed, outer_holes
+        strict = _solve(board_i, ai, bi, outer_holes)
         previous = lower, best.length
         lower = max(lower, relaxed.length)
-        if strict is not None:
-            best = min(best, strict)
+        if strict is not None and strict < best:
+            # The winning witness may come from an earlier refinement.
+            best, best_holes = strict, outer_holes
         if lower > best.length:
             notes.append(Diagnostic("INCONSISTENT_BOUNDS", "polygonal bounds inverted"))
-            return 0.0, _NO_PATH
+            return 0.0, _NO_PATH, []
         if best.length - lower < max_interval_mm:
             break
         if n >= max_segments or (best.points and previous == (lower, best.length)):
             notes.append(Diagnostic("INTERVAL_NOT_CONVERGED", f"interval still wide at {n} segments"))
             break
         n = min(2 * n, max_segments)
-    return lower, best
+    return lower, best, best_holes
+
+
+def _detoured(path: _Route, effective: list[str], holes: list[BaseGeometry]) -> tuple[str, ...]:
+    """Attribute bends on the actual restrictive walls, excluding straight tangencies."""
+    points = path.points
+    turns = [b for a, b, c in zip(points, points[1:], points[2:]) if _turn(a, b, c)]
+    if not turns:
+        return ()
+    bends = MultiPoint(turns)
+    return tuple(sid for sid, hole in zip(effective, holes, strict=True)
+                 if hole.boundary.intersects(bends))
 
 
 def _crossed(path: _Route, slots: Iterable[SlotInput]) -> tuple[str, ...]:
@@ -418,11 +433,12 @@ def evaluate_creepage_envelope(
         if not active or (worst and slot.width_tol_mm):
             traversable.append(slot)
 
-    lower, upper = _envelope(geom_a, geom_b, outline, cuts, max_interval_mm, max_segments, notes)
+    lower, upper, holes = _envelope(geom_a, geom_b, outline, cuts, max_interval_mm, max_segments, notes)
     state = _verdict(lower, upper.length, required_mm) if upper.points else "UNMEASURED"
     return CreepMeasurement(
         layer_id, net_a, net_b, mode, lower, upper.length, upper.points,
         _crossed(upper, traversable), tuple(bridged), tuple(effective), state, tuple(notes),
+        detoured_slot_ids=_detoured(upper, effective, holes),
     )
 
 

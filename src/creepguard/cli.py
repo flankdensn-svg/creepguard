@@ -184,7 +184,7 @@ def _measure(board, targets, doc, fab, codes):
     from .rules import trace_pair_thresholds
 
     cuts = _existing_cuts(board, fab, doc)
-    findings, contacts = [], []
+    findings, details = [], []
     for t in targets:
         req = t.thresholds
         a, b = (union_all([c.geom for c in board.copper
@@ -195,6 +195,7 @@ def _measure(board, targets, doc, fab, codes):
             codes.extend(d.code for d in r.diagnostics)
         if not req.write_allowed:
             codes.append("RULE_UNVERIFIED")
+        detours = {}
         if board.outline is not None and req.x_groove.state == "RESOLVED":
             air, n, w = measure_pair_both_distances(
                 a, b, board.outline, cuts, req.x_groove.required_mm,
@@ -202,6 +203,7 @@ def _measure(board, targets, doc, fab, codes):
                 required_creepage_mm=req.creepage.required_mm, **labels)
             nom = _metric(n, req.creepage, n.path_points_mm)
             worst = _metric(w, req.creepage, w.path_points_mm)
+            detours = {"creep": n.detoured_slot_ids, "worst": w.detoured_slot_ids}
             for m in (n, w):
                 codes.extend(d.code for d in m.diagnostics)
         else:
@@ -209,7 +211,7 @@ def _measure(board, targets, doc, fab, codes):
             nom = worst = dict(pair=[t.net_a, t.net_b], L=None, U=None, pathU=[],
                                req=None, state="UNMEASURED")
         air = _attribute_clearance(air, board.copper)
-        contacts.append(air)
+        details.append(dict(source_a=air.source_a, source_b=air.source_b, detours=detours))
         gap = _metric(air, req.clearance, [air.point_a, air.point_b])
         if gap["state"] == "FAIL":
             codes.append("CLEARANCE_FAIL")
@@ -218,7 +220,7 @@ def _measure(board, targets, doc, fab, codes):
         findings.append(dict(layer=t.layer_id, air=gap, creep=nom, worst=worst,
                              thresholds=trace_pair_thresholds(req),
                              state=_state([m["state"] for m in (gap, nom, worst)])))
-    return findings, contacts
+    return findings, details
 
 
 def assess(project, config=None, board=None) -> Assessment:
@@ -260,7 +262,7 @@ def assess(project, config=None, board=None) -> Assessment:
     configured = _targets(pcb, domains, cfg, blocks)
     targets = [target for target, _ in configured]
     codes = list(blocks)
-    findings, contacts = _measure(pcb, targets, doc, fab, codes)
+    findings, details = _measure(pcb, targets, doc, fab, codes)
     states = [f["state"] for f in findings]
     if blocks or not findings:
         states.append("UNMEASURED")
@@ -272,8 +274,8 @@ def assess(project, config=None, board=None) -> Assessment:
     # Keep presentation fields out of inspect/verify JSON, rule snapshots and plan IDs.
     # Match by target order: multiple operating states can share a pair and layer.
     assessment.display_findings = [
-        dict(f, source_a=air.source_a, source_b=air.source_b, spec_confirmed=confirmed)
-        for f, air, (_, confirmed) in zip(findings, contacts, configured, strict=True)]
+        dict(f, **detail, spec_confirmed=confirmed)
+        for f, detail, (_, confirmed) in zip(findings, details, configured, strict=True)]
     return assessment
 
 
@@ -648,6 +650,8 @@ def _inspection_lines(findings):
             line = f"  {label:<17} {m['state']}  {_interval(m)} / {_mm(m['req'])} mm"
             if m["state"] == "FAIL":
                 line += f"  margin={_mm(m['L'] - m['req'])} mm"
+            if ids := f["detours"].get(key):
+                line += "  绕槽=" + ", ".join(ids)
             yield line
 
 
@@ -665,12 +669,30 @@ def _fix_lines(a, plan):
         for i, slot in enumerate(plan.slots, 1):
             yield (f"slot {i}  start={xy(slot.start)} mm  end={xy(slot.end)} mm  "
                    f"width={slot.width_mm:.3f} mm")
+        if plan.alternatives:
+            air_limit = min(check.clearance.lower_mm - target.thresholds.clearance.required_mm
+                            for check, target in zip(plan.after_worst, a.targets, strict=True))
+            yield (f"alternatives:  最小裕量降序（受空气间隙约束，最高 {air_limit:.3f} mm），"
+                   "槽数、总面积升序，同分按槽坐标排序")
+            for option in plan.alternatives:
+                label = " selected" if option["selected"] else ""
+                cuts = " / ".join(f"{s['width_mm']:.3f} mm {xy(s['start'])}→{xy(s['end'])}"
+                                  for s in option["slots"])
+                yield (f"  #{option['rank']}{label}  margin={option['min_worst_margin_mm']:.3f} mm  "
+                       f"slots={option['slot_count']}  area={option['total_area_mm2']:.3f} mm²  "
+                       f"copper_margin={option['min_copper_margin_mm']:.3f} mm  {cuts}")
+        if plan.status == "REFUSED":
+            for note in plan.diagnostics:
+                if note.code in plan.refusal_codes and note.source:
+                    yield f"  {note.code}  {note.message}"
     # A clearance refusal short-circuits planning. The assessment still has both
     # creepage measurements, and there is no hypothetical after-state to claim.
     for i, f in enumerate(a.display_findings):
         after = {}
+        detours = f["detours"]
         if plan and plan.after_nominal:
             n, w = plan.after_nominal[i], plan.after_worst[i]
+            detours = {"creep": n.creepage.detoured_slot_ids, "worst": w.creepage.detoured_slot_ids}
             req = a.targets[i].thresholds
             after = {"creep": _metric(n.creepage, req.creepage, ()),
                      "worst": _metric(w.creepage, req.creepage, ()),
@@ -683,6 +705,8 @@ def _fix_lines(a, plan):
             change = f" → {reading(after[key])}" if after else ""
             if key == "air":
                 label += " nominal/worst"
+            if ids := detours.get(key):
+                change += "  绕槽=" + ", ".join(ids)
             yield f"  {label:<23} {reading(f[key])}{change}"
     if plan:
         for shift in plan.shift_suggestions:
