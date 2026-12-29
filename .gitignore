@@ -9,3 +9,5 @@ benchmarks/real_projects/cache/
 *.tmp
 out/
 *.lock
+
+workspaces/
