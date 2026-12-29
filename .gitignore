@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.creepguard_backup/
+benchmarks/real_projects/cache/
+*.tmp
+out/
+*.lock
