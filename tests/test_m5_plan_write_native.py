@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from shapely.geometry import Point, box
 
-from creepguard import native, plan, schema, write
+from creepguard import cli, mcp, native, plan, schema, write
 from creepguard.domain import PairRule
 from creepguard.fab import FabProfile
 from creepguard.log import parse_log
@@ -402,18 +402,180 @@ def test_drc_fingerprints_keep_multiplicity_and_distances():
     assert not incomplete["complete"] and incomplete["status"] == "UNMEASURED"
 
 
+STUB_TARGET = dict(expected_project_path="fixture/target.eprj3", expected_board_uuid="b",
+                   session_id="offline-session")
+
+
+def stub_observation():
+    return dict(ok=True, sessionId="offline-session", boardUuid="b",
+                projectPath="fixture/./target.eprj3", docSynced=True,
+                drc=dict(state="passed", violations=[], failedItems=0, totalCount=0))
+
+
 @pytest.mark.parametrize("state,failed,geometry,expected", [
     ("passed", 0, "PASS", 0), ("failed", 0, "PASS", 1), ("passed", 1, "PASS", 2),
     ("incomplete", 1, "FAIL", 1), ("passed", 0, "UNMEASURED", 2),
 ])
 def test_stub_doctor_is_independent_of_drc(state, failed, geometry, expected):
+    """Offline stub: an identified and ready document still needs complete DRC."""
     def stub(argv):
         value = {"ok": True}
         if argv[1] == "invoke":
             assert "checkDetailed" in argv[-1]
+            value = stub_observation()
             value["drc"] = dict(state=state, violations=[], failedItems=failed, totalCount=0)
         return subprocess.CompletedProcess(argv, 0, json.dumps(dict(ok=True, value=value)))
 
-    result = native.verify_with_native_policy(geometry, require_native_drc=True, runner=stub)
+    result = native.verify_with_native_policy(geometry, require_native_drc=True, runner=stub,
+                                              **STUB_TARGET)
     assert result["exit_code"] == expected
     assert native.native_compare_contract("PASS", runner=stub)["status"] == "UNMEASURED"
+
+
+@pytest.mark.parametrize("missing", STUB_TARGET)
+def test_stub_missing_target_stops_after_doctor(missing):
+    """Offline stub: no unbound invoke, including when an editor is available."""
+    calls = []
+
+    def stub(argv):
+        calls.append(argv[1])
+        return {"ok": True, "value": {"ok": True}}
+
+    target = STUB_TARGET.copy()
+    del target[missing]
+    result = native.verify_with_native_policy("PASS", require_native_drc=True, runner=stub, **target)
+    assert calls == ["doctor"]
+    assert result["native_status"] == "UNMEASURED" and result["exit_code"] == 2
+    assert result["reason"] == "BOARD_IDENTITY_MISSING"
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("boardUuid", "NOT_THE_TARGET", "BOARD_IDENTITY_MISMATCH"),
+    ("boardUuid", None, "BOARD_IDENTITY_MISSING"),
+    ("boardUuid", " ", "BOARD_IDENTITY_MISSING"),
+    ("sessionId", "other-session", "SESSION_MISMATCH"),
+    ("sessionId", None, "SESSION_MISMATCH"),
+    ("projectPath", "other/target.eprj3", "PROJECT_IDENTITY_MISMATCH"),
+    ("projectPath", None, "PROJECT_IDENTITY_MISMATCH"),
+    ("docSynced", False, "DOC_SYNC_UNCONFIRMED"),
+    ("docSynced", 1, "DOC_SYNC_UNCONFIRMED"),
+    ("docSynced", None, "DOC_SYNC_UNCONFIRMED"),
+])
+def test_stub_zero_violations_cannot_override_identity_or_sync(field, value, reason):
+    """Offline stub: zero violations on another PCB/session are not target evidence."""
+    observation = stub_observation()
+    if value is None:
+        del observation[field]
+    else:
+        observation[field] = value
+
+    def stub(argv):
+        return {"ok": True, "value": observation if argv[1] == "invoke" else {"ok": True}}
+
+    result = native.verify_with_native_policy("PASS", require_native_drc=True, runner=stub,
+                                              **STUB_TARGET)
+    assert result["status"] == result["native_status"] == "UNMEASURED"
+    assert result["exit_code"] == 2 and result["reason"] == reason
+    assert "drc" not in result
+    identity = result["identity"]
+    assert identity["actual_board_uuid"] == observation.get("boardUuid")
+    assert identity["actual_project_path"] == observation.get("projectPath")
+    assert identity["actual_session_id"] == observation.get("sessionId")
+    assert identity["doc_synced"] is (observation.get("docSynced") is True)
+
+
+def test_stub_matching_session_project_and_synced_pcb_pass():
+    """Offline stub only. Check invocation arguments and barrier order, not a live DRC."""
+    calls = []
+
+    def stub(argv):
+        calls.append(argv)
+        return {"ok": True, "value": stub_observation() if argv[1] == "invoke" else {"ok": True}}
+
+    result = native.verify_with_native_policy("PASS", require_native_drc=True, runner=stub,
+                                              **STUB_TARGET)
+    assert [argv[1] for argv in calls] == ["doctor", "invoke"]
+    argv = calls[-1]
+    assert argv[argv.index("--session") + 1] == STUB_TARGET["session_id"]
+    code = argv[argv.index("--code") + 1]
+    assert "getCurrentProjectInfo" in code and "getCurrentDocumentInfo" in code
+    assert code.index("await eda.dmt_EditorControl.waitForDocumentReady") < code.index("checkDetailed()")
+    assert result["native_status"] == result["status"] == "PASS" and result["exit_code"] == 0
+    assert result["identity"].items() >= STUB_TARGET.items()
+    assert result["identity"]["doc_synced"] is True
+
+
+def test_stub_wrong_board_retains_geometry_failure():
+    """Offline stub: wrong-board DRC cannot settle a known local violation."""
+    def stub(argv):
+        value = dict(stub_observation(), boardUuid="NOT_THE_TARGET")
+        return {"ok": True, "value": value if argv[1] == "invoke" else {"ok": True}}
+
+    result = native.verify_with_native_policy("FAIL", require_native_drc=True, runner=stub,
+                                              **STUB_TARGET)
+    assert result["geometry_status"] == "FAIL"
+    assert result["reason"] == "BOARD_IDENTITY_MISMATCH"
+    assert result["native_status"] == "UNMEASURED" and result["exit_code"] == 2
+
+
+def test_stub_cli_mcp_session_binding(tmp_path, monkeypatch, capsys):
+    """Offline desktop stub: the CLI and MCP use the same selected project and PCB."""
+    (tmp_path / "pcb").mkdir()
+    (tmp_path / "pcb" / "target.epcb2").write_bytes(source(suffix=False, gap=7))
+    marker = tmp_path / "target.eprj3"
+    marker.write_text("{}", encoding="utf-8")
+    (tmp_path / "creepguard.toml").write_text("""
+[standard]
+pollution_degree = 2
+[domains.primary]
+category = "MAINS_HV"
+nets = ["L"]
+[domains.secondary]
+category = "SELV"
+nets = ["GND"]
+[[pairs]]
+a = "net:L"
+b = "net:GND"
+insulation = "REINFORCED"
+basis = "SPEC-HV-001"
+spec_confirmed = true
+required_creepage_mm = 6.0
+required_clearance_mm = 4.0
+""", encoding="utf-8")
+    session = {"sessionId": "offline-session", "status": "alive", "path": str(marker.resolve())}
+    calls = []
+
+    def desktop(argv, **kwargs):
+        calls.append(argv[1])
+        if argv[1] == "doctor":
+            value = {"connected": True}
+        elif argv[1:] == ["session", "list"]:
+            value = [session]
+        else:
+            assert argv[1:4] == ["invoke", "--session", "offline-session"]
+            params = json.loads(argv[argv.index("--args") + 1])
+            assert params["targetBoardUuid"] == "b"
+            assert params["session"]["path"] == str(marker.resolve())
+            value = dict(stub_observation(), projectPath=session["path"])
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "value": value}))
+
+    monkeypatch.setattr(native, "find_lceda_pro", lambda: "offline-client")
+    monkeypatch.setattr(native.subprocess, "run", desktop)
+    args = ["verify", str(tmp_path), "--require-native-drc", "--session", "offline-session"]
+    assert cli.main(args) == 0
+    checked = json.loads(capsys.readouterr().out)
+    assert checked["drc"]["identity"]["expected_project_path"] == str(marker.resolve())
+    assert checked["drc"]["identity"]["expected_board_uuid"] == "b"
+    server = mcp.MCPServer([tmp_path])
+    server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-03-26"}})
+    request = {"name": "cg_verify", "arguments": {"p": str(marker), "require_native_drc": True,
+                                                  "session": "offline-session"}}
+    rpc = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": request})
+    remote = json.loads(rpc["result"]["content"][0]["text"])
+    assert remote["exit"] == 0 and remote["data"]["drc"] == checked["drc"]
+    assert calls == ["doctor", "session", "invoke"] * 2
+    session["path"] = str(tmp_path / "unrelated.eprj3")
+    assert cli.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["drc"]["code"] == "PROJECT_IDENTITY_MISMATCH"
+    assert calls[-2:] == ["doctor", "session"]

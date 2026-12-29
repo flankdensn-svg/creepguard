@@ -1,39 +1,711 @@
-"""CreepGuard command-line entry point."""
+"""CLI and shared, transport-independent CreepGuard operations."""
+
+from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import math
 import sys
 from collections.abc import Sequence
-from typing import NoReturn
+from dataclasses import asdict, dataclass, replace
+from importlib import import_module
+from itertools import combinations
+from pathlib import Path
+from time import perf_counter
+from typing import TYPE_CHECKING, NoReturn
+
+from . import native
+from .schema import KNOWN_OFFICIAL_SCHEMA_CONFLICT
+
+if TYPE_CHECKING:
+    from .fab import FabProfile
+    from .log import Document
+    from .model import BoardIR
+    from .plan import FixPlan, PairTarget
+    from .reader import LoadedProject
+    from .receipt import Receipt
+
+_EXIT = {"FAIL": 1, "UNMEASURED": 2, "PASS": 0}
+_ARCHIVE_HINT = "只读 .epro2 归档。请先导出到独立的 .eprj3 工程副本，再对含 pcb/*.epcb2 的目录执行修复。"
 
 
 class ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        # Exit code 2 is reserved for UNMEASURED, including in subparsers.
         self.print_usage(sys.stderr)
         print(f"{self.prog}: error: {message}", file=sys.stderr)
         sys.exit(64)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = ArgumentParser(
-        prog="creepguard",
-        description="PCB 爬电距离与电气间隙检查（M1 骨架，仅提供帮助）。",
-    )
+class OperationError(RuntimeError):
+    def __init__(self, code, message=""):
+        self.code = code
+        super().__init__(message or code)
+
+
+def _state(states):
+    states = set(states)
+    return next((s for s in _EXIT if s in states), "UNMEASURED")
+
+
+def result(geometry, codes=(), *, status=None, exit_code=None, **fields):
+    return {"exit": _EXIT[geometry] if exit_code is None else exit_code, "geometry": geometry,
+            "codes": list(dict.fromkeys(codes)), "status": status or geometry, **fields}
+
+
+def failure(exc):
+    return result("UNMEASURED", [getattr(exc, "code", "OPERATION_ERROR")],
+                  status="REFUSED", message=str(exc))
+
+
+def doctor():
+    checks = {"python": sys.version.split()[0], "schema": KNOWN_OFFICIAL_SCHEMA_CONFLICT}
+    codes = []
+    for name, major in (("shapely", 2), ("networkx", 3)):
+        try:
+            version = import_module(name).__version__
+            checks[name] = version
+            if int(version.split(".")[0]) < major:
+                codes.append("UNSUPPORTED_" + name.upper())
+        except ImportError:
+            checks[name] = None
+            codes.append("MISSING_" + name.upper())
+    probe = native.probe_doctor()
+    checks["lceda-pro"] = probe
+    if probe["status"] != "PASS":
+        codes.append(probe["code"])
+    state = "UNMEASURED" if codes else "PASS"
+    return result("UNMEASURED", codes, checks=checks, status=state, exit_code=_EXIT[state])
+
+
+def project_root(path: Path) -> Path:
+    return path if path.is_dir() else path.parent
+
+
+def config_file(path: Path, config=None) -> Path:
+    return Path(config) if config else project_root(path) / "creepguard.toml"
+
+
+def _digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _writable_project(path):
+    if path.is_file() and path.suffix.lower() == ".epro2":
+        raise OperationError("READ_ONLY_ARCHIVE", _ARCHIVE_HINT)
+
+
+@dataclass
+class Assessment:
+    project: LoadedProject
+    board: BoardIR
+    doc: Document
+    source: Path | None
+    sha: str
+    config: Path
+    config_sha: str | None
+    fab: FabProfile
+    targets: list[PairTarget]
+    findings: list[dict]
+    blocks: list[str]
+    geometry: str
+    codes: list[str]
+
+    def inspection(self):
+        return result(self.geometry, self.codes, findings=self.findings, units="um",
+                      board_uuid=self.board.board_uuid, title=self.board.title,
+                      project_sha256=self.project.sha256, board_sha256=self.sha,
+                      project_kind=self.project.project_kind, config_sha256=self.config_sha)
+
+    def plan(self) -> FixPlan | None:
+        from .plan import plan_fix
+
+        if self.blocks:
+            return None
+        return plan_fix(self.board, self.targets, board_sha256=self.sha,
+                        fab=self.fab, document=self.doc)
+
+    def check_snapshot(self):
+        from .reader import load_project
+
+        if (load_project(self.project.source_path).sha256 != self.project.sha256
+                or (_digest(self.config) if self.config.exists() else None) != self.config_sha):
+            raise OperationError("STALE_FILE")
+
+
+def _targets(board, domains, cfg, blocks):
+    """Expand each configured operating state on both supported outer faces."""
+    from .plan import PairTarget
+    from .rules import resolve_pair_thresholds
+    from .selector import UNRESOLVED, resolve_creepage
+
+    layers = {}
+    for c in board.copper:
+        if c.net_name:
+            layers.setdefault(c.net_name, set()).add(c.layer_id)
+    targets, matched = [], set()
+    if not cfg.pairs:
+        blocks.append("UNKNOWN_DOMAIN" if domains.unknown_nets else "NO_PAIR_RULE")
+        return targets
+    has_native = (any(r.rule_type == "CREEPAGE" for r in board.rules)
+                  or any("CREEPAGE" in s.rule_key_value for s in board.rule_selectors))
+    for a, b in combinations(sorted(layers), 2):
+        rules = domains.rules_for(a, b)
+        if not rules:
+            continue
+        native_mm = None
+        if has_native:
+            notes = []
+            record = resolve_creepage(board.rules, board.rule_selectors, notes, net_names=(a, b))
+            native_mm = record.creepage_mm if record else None
+            if native_mm is None:
+                blocks.append(UNRESOLVED)
+        faces = layers[a] & layers[b] & {1, 2}
+        if not faces:
+            blocks.append("CROSS_LAYER_UNSUPPORTED")
+        for rule in rules:
+            matched.add(rule)
+            threshold = resolve_pair_thresholds(rule, cfg.standard, native_mm)
+            for layer in sorted(faces):
+                targets.append(PairTarget(a, b, threshold, layer))
+    if any(rule not in matched for rule in cfg.pairs):
+        blocks.append("MISSING_CONDUCTOR")
+    return targets
+
+
+def _measure(board, targets, doc, fab, codes):
+    from shapely import union_all
+
+    from .air import compute_clearance
+    from .creep import measure_pair_both_distances
+    from .plan import _existing_cuts
+    from .report import _metric
+    from .rules import trace_pair_thresholds
+
+    cuts = _existing_cuts(board, fab, doc)
+    findings = []
+    for t in targets:
+        req = t.thresholds
+        a, b = (union_all([c.geom for c in board.copper
+                           if c.net_name == net and c.layer_id == t.layer_id])
+                for net in (t.net_a, t.net_b))
+        labels = dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, tol_mm=t.air_tol_mm)
+        for r in (req.creepage, req.clearance, req.x_groove):
+            codes.extend(d.code for d in r.diagnostics)
+        if not req.write_allowed:
+            codes.append("RULE_UNVERIFIED")
+        if board.outline is not None and req.x_groove.state == "RESOLVED":
+            air, n, w = measure_pair_both_distances(
+                a, b, board.outline, cuts, req.x_groove.required_mm,
+                required_clearance_mm=req.clearance.required_mm,
+                required_creepage_mm=req.creepage.required_mm, **labels)
+            nom = _metric(n, req.creepage, n.path_points_mm)
+            worst = _metric(w, req.creepage, w.path_points_mm)
+            for m in (n, w):
+                codes.extend(d.code for d in m.diagnostics)
+        else:
+            air = compute_clearance(a, b, req.clearance.required_mm, **labels)
+            nom = worst = dict(pair=[t.net_a, t.net_b], L=None, U=None, pathU=[],
+                               req=None, state="UNMEASURED")
+        gap = _metric(air, req.clearance, [air.point_a, air.point_b])
+        if gap["state"] == "FAIL":
+            codes.append("CLEARANCE_FAIL")
+        if "FAIL" in (nom["state"], worst["state"]):
+            codes.append("CREEPAGE_FAIL")
+        findings.append(dict(layer=t.layer_id, air=gap, creep=nom, worst=worst,
+                             thresholds=trace_pair_thresholds(req),
+                             state=_state([m["state"] for m in (gap, nom, worst)])))
+    return findings
+
+
+def assess(project, config=None, board=None) -> Assessment:
+    from .domain import CreepGuardConfig, build_domain_model, load_creepguard_config
+    from .fab import FabProfile
+    from .model import build_boards, build_schematics
+    from .plan import _board_blocks
+    from .reader import load_project
+
+    path = Path(project).absolute()
+    loaded = load_project(path)
+    boards = build_boards(loaded)
+    if board is not None:
+        boards = [b for b in boards if b.board_uuid == board or b.title == board]
+    if len(boards) != 1:
+        raise OperationError("AMBIGUOUS_BOARD" if boards else "BOARD_NOT_FOUND",
+                             "请用 --board 指定唯一 PCB 的 UUID 或标题")
+    pcb, = boards
+    doc = loaded.documents[pcb.board_uuid]
+    name = doc.segments[-1].source
+    source = project_root(path) / name if loaded.project_kind == "eprj3" else None
+    cfg_path = config_file(path, config).absolute()
+    if config or cfg_path.exists():
+        cfg_sha = _digest(cfg_path)
+        cfg = load_creepguard_config(cfg_path)
+        if _digest(cfg_path) != cfg_sha:
+            raise OperationError("STALE_FILE")
+    else:
+        cfg_sha, cfg = None, CreepGuardConfig()
+    fab = FabProfile(**cfg.fab)
+    pages = build_schematics(loaded)
+    domains = build_domain_model(pages, cfg, board=pcb)
+    blocks = sorted(_board_blocks(pcb, fab))
+    if len({s.source for s in doc.segments}) != 1:
+        blocks.append("MULTIPLE_PCB_SOURCES")
+    notes = [*loaded.diagnostics, *pcb.diagnostics, *domains.diagnostics,
+             *(d for page in pages for d in page.diagnostics)]
+    blocks.extend(d.code for d in notes if d.code not in ("DOMAIN_HINT", "DUPLICATE_RECORD"))
+    targets = _targets(pcb, domains, cfg, blocks)
+    codes = list(blocks)
+    findings = _measure(pcb, targets, doc, fab, codes)
+    states = [f["state"] for f in findings]
+    if blocks or not findings:
+        states.append("UNMEASURED")
+    if domains.bypass_shorts:
+        states.append("FAIL")
+    return Assessment(loaded, pcb, doc, source, loaded.source_hashes[name], cfg_path,
+                      cfg_sha, fab, targets, findings, list(dict.fromkeys(blocks)),
+                      _state(states), list(dict.fromkeys(codes)))
+
+
+def _finite(value):
+    """An unbounded path in a refused M5 plan has no finite JSON upper bound."""
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def preview(a: Assessment, plan: FixPlan | None):
+    status = plan.status if plan else "REFUSED"
+    reasons = list(plan.refusal_codes) if plan else a.blocks
+    diff = _finite(asdict(plan)) if plan else {"slots": [], "findings": a.findings}
+    state = "PASS" if status in ("PLANNED", "NO_CHANGE") else a.geometry
+    if status == "REFUSED" and state == "PASS":
+        state = "UNMEASURED"
+    return result(state, reasons, status=status, geometry_before=a.geometry,
+                  project_sha256=a.project.sha256, planId=plan.plan_id if plan else None,
+                  diff=diff, refusal_codes=reasons)
+
+
+def apply(a: Assessment, plan: FixPlan, *, out_dir=None):
+    from .write import apply_fix_plan
+
+    _writable_project(a.project.source_path)
+    if a.source is None or a.source.suffix.lower() != ".epcb2" or not plan.writable():
+        raise OperationError("PLAN_NOT_WRITABLE")
+    if a.source.resolve().parent != project_root(a.project.source_path).resolve() / "pcb":
+        raise OperationError("INVALID_SOURCE")
+    a.check_snapshot()
+    receipt = apply_fix_plan(a.source, plan, backup_dir=out_dir,
+                             doc_end_offset=a.doc.end_offset, max_ticket=a.doc.max_ticket)
+    return receipt, result("PASS", status="APPLIED", receiptId=receipt.run_id,
+                           receipt=str(receipt.receipt_path), planId=plan.plan_id,
+                           before_sha256=receipt.before_sha256, after_sha256=receipt.after_sha256)
+
+
+def _receipt_source(project, receipt):
+    path = Path(project)
+    _writable_project(path)
+    root = project_root(path).resolve()
+    source = Path(receipt.source_path)
+    if (not (path.is_dir() or (path.is_file() and path.suffix.lower() == ".eprj3"))
+            or not any(root.glob("*.eprj3")) or source.parent != root / "pcb"
+            or source.resolve() != source or source.suffix.lower() != ".epcb2"):
+        raise OperationError("RECEIPT_PROJECT_MISMATCH")
+    return source
+
+
+def rollback(project, receipt_path):
+    from .receipt import read_receipt
+    from .write import rollback_from_receipt
+
+    receipt = read_receipt(receipt_path)
+    source = _receipt_source(project, receipt)
+    restored = rollback_from_receipt(source, receipt_path)
+    if restored["status"] != "RESTORED":
+        raise OperationError(restored["code"])
+    return result("UNMEASURED", exit_code=0, receiptId=receipt.run_id, **restored)
+
+
+def _check_receipt(a: Assessment, receipt: Receipt):
+    from .plan import Slot, compute_plan_id
+
+    if (a.source is None or a.source.resolve() != _receipt_source(a.project.source_path, receipt)
+            or receipt.geometry.get("board_uuid") != a.board.board_uuid
+            or receipt.after_sha256 != a.sha):
+        raise OperationError("STALE_FILE")
+    slots = tuple(Slot(**s) for s in receipt.geometry.get("slots", []))
+    if (not slots or len(slots) != len(receipt.added_records)
+            or compute_plan_id(receipt.before_sha256, a.board.board_uuid, slots,
+                               receipt.rules_snapshot) != receipt.plan_id):
+        raise OperationError("INVALID_RECEIPT")
+    for slot, record in zip(slots, receipt.added_records):
+        current = a.doc.records.get(record["outer"]["id"])
+        if not current or current.outer != record["outer"] or current.data != record["inner"]:
+            raise OperationError("INVALID_RECEIPT")
+        actual = Slot.from_fill_path(current.data["path"])
+        if (actual is None or abs(actual.width_mm - slot.width_mm) > 1e-9
+                or actual.axis.hausdorff_distance(slot.axis) > 1e-9):
+            raise OperationError("INVALID_RECEIPT")
+    targets = [dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, air_tol_mm=t.air_tol_mm,
+                    thresholds=f["thresholds"]) for t, f in zip(a.targets, a.findings, strict=True)]
+    if receipt.rules_snapshot != {"targets": targets, "fab": asdict(a.fab)}:
+        a.blocks.append("RULE_SNAPSHOT_MISMATCH")
+        a.codes.append("RULE_SNAPSHOT_MISMATCH")
+        a.geometry = _state([a.geometry, "UNMEASURED"])
+
+
+def _without(board, ids):
+    return replace(board, holes=[h for h in board.holes if h.component_ref or h.source_id not in ids])
+
+
+def _baseline(a, before, config, receipt):
+    """Accept a project, inspect JSON or checkDetailed JSON baseline."""
+    old_hash = receipt.before_sha256 if receipt else ""
+    old = None
+    items = None
+    if before:
+        path = Path(before)
+        if path.is_file() and path.suffix.lower() == ".json":
+            raw = json.loads(path.read_bytes())
+            if isinstance(raw, dict) and "findings" in raw:
+                if (raw.get("board_uuid") != a.board.board_uuid or raw.get("units") != "um"
+                        or not isinstance(raw["findings"], list) or not raw.get("board_sha256")
+                        or (old_hash and old_hash != raw["board_sha256"])):
+                    raise OperationError("BASELINE_MISMATCH")
+                old_hash, old = raw["board_sha256"], raw["findings"]
+            else:
+                items = raw.get("drc", raw) if isinstance(raw, dict) else raw
+                if not isinstance(items, (list, dict)):
+                    raise OperationError("INVALID_BASELINE")
+        else:
+            original = assess(path, a.config if a.config_sha else config, a.board.board_uuid)
+            if old_hash and old_hash != original.sha:
+                raise OperationError("BASELINE_MISMATCH")
+            old_hash, old = original.sha, original.findings
+    if receipt and old is None:
+        # The M5 transaction added only these cuts. Re-evaluate the same targets
+        # in the same units instead of mixing raw mm receipt rows with C08 µm.
+        board = _without(a.board, {r["outer"]["id"] for r in receipt.added_records})
+        old = _measure(board, a.targets, a.doc, a.fab, [])
+    return old_hash, old, items
+
+
+def _native_project_path(project: LoadedProject) -> str | None:
+    """Desktop sessions identify a folder project by its .eprj3 file."""
+    path = project.source_path
+    if path.is_dir():
+        markers = [name for name in project.raw_sources if name.lower().endswith(".eprj3")]
+        if len(markers) != 1:
+            return None
+        path = path / markers[0]
+    return str(path.resolve())
+
+
+def verify(project, config=None, before=None, *, require_native_drc=False,
+           native_compare=False, manifest=None, receipt=None, session_id=None):
+    from .receipt import read_receipt
+
+    proof = read_receipt(receipt) if receipt else None
+    a = assess(project, config, proof.geometry.get("board_uuid") if proof else None)
+    if proof:
+        _check_receipt(a, proof)
+    old_hash, old, items = _baseline(a, before, config, proof)
+    evidence = json.loads(Path(manifest).read_bytes()) if manifest else {}
+    if not isinstance(evidence, dict):
+        raise OperationError("INVALID_MANIFEST")
+    # The manifest can supply comparison evidence, never a verdict or executable.
+    if (evidence.get("board_uuid", a.board.board_uuid) != a.board.board_uuid
+            or evidence.get("after_sha256", a.sha) != a.sha
+            or (old_hash and evidence.get("before_sha256", old_hash) != old_hash)):
+        raise OperationError("MANIFEST_MISMATCH")
+    if items is None and native_compare:
+        items = evidence.get("before_items")
+    after_items = evidence.get("after_items")
+    live = comparison = None
+    if require_native_drc or (native_compare and items is not None and after_items is None):
+        live = native.verify_with_native_policy(
+            a.geometry, require_native_drc=True, session_id=session_id,
+            expected_project_path=_native_project_path(a.project), expected_board_uuid=a.board.board_uuid)
+        if not native_compare or after_items is None:
+            after_items = live.get("drc")
+    if native_compare:
+        bound = (evidence.get("board_uuid") == a.board.board_uuid
+                 and evidence.get("after_sha256") == a.sha)
+        comparison = native.native_compare_contract(
+            a.geometry, board_uuid=a.board.board_uuid,
+            conductor_pairs=[[t.net_a, t.net_b] for t in a.targets],
+            before_sha256=old_hash or evidence.get("before_sha256", ""), after_sha256=a.sha,
+            geometry_rules=[f["thresholds"] for f in a.findings],
+            native_rules=evidence.get("native_rules"), before_distances=old,
+            after_distances=a.findings, slots_retained=evidence.get("slots_retained"),
+            manufacturing_hashes=evidence.get("manufacturing_hashes"),
+            manufacturing_slots_verified=evidence.get("manufacturing_slots_verified"),
+            before_items=items, after_items=after_items,
+            evidence_kind=evidence.get("evidence_kind", "UNMEASURED") if bound else "UNMEASURED")
+    policies = [p for p in (live, comparison) if p]
+    if not policies:
+        policies.append(native.verify_with_native_policy(a.geometry))
+    policy = policies[0]
+    reasons = [p["code"] for p in policies if p["code"]]
+    status = ("UNMEASURED" if native.UNBOUND_NATIVE.intersection(reasons) else
+              _state(p["status"] for p in policies))
+    drc = {"status": policy["native_status"], "code": policy["code"]}
+    if live:
+        drc["scope"] = "ACTIVE_PCB"
+        drc["identity"] = live["identity"]
+    elif comparison:
+        drc["scope"] = "SUPPLIED_EVIDENCE"
+    diff = {"before_sha256": old_hash, "after_sha256": a.sha, "units": "um",
+            "before": old, "after": a.findings, "drc": comparison["drc"] if comparison else None}
+    if items is not None and diff["drc"] is None:
+        if live and after_items is not None:
+            diff["drc"] = native.diff_drc_violations(items, after_items)
+            if diff["drc"]["status"] != "PASS":
+                reasons.append("DRC_REGRESSION" if diff["drc"]["regression"] else "DRC_INCOMPLETE")
+                status = _state([status, diff["drc"]["status"]])
+        else:
+            diff["drc"] = {"status": "UNMEASURED", "code": "DRC_INCOMPLETE"}
+    return result(a.geometry, [*a.codes, *reasons], status=status, exit_code=_EXIT[status],
+                  geometry_status=a.geometry, native_status=drc["status"], drc=drc, diff=diff,
+                  comparison=comparison, board_uuid=a.board.board_uuid)
+
+
+def _slider(a, plan, proof, index):
+    from .plan import Slot
+    from .report import build_slider_payload
+
+    board = a.board
+    slots = plan.slots if plan else ()
+    removed = set()
+    if proof:
+        removed = {r["outer"]["id"] for r in proof.added_records}
+        slots = tuple(Slot.from_fill_path(r["inner"]["path"]) for r in proof.added_records)
+        if not all(slots):
+            raise OperationError("INVALID_RECEIPT")
+    elif not slots:
+        # Reopen existing M5 cuts even when the caller no longer has a receipt.
+        found = []
+        for hole in board.holes:
+            if hole.source_type == "FILL" and not hole.component_ref:
+                row = a.doc.records[hole.source_id]
+                slot = Slot.from_fill_path(row.data["path"])
+                if slot:
+                    removed.add(hole.source_id)
+                    found.append(slot)
+        slots = tuple(found)
+    if index >= len(slots) and (index or slots):
+        raise OperationError("INVALID_SLOT_INDEX")
+    if not slots or a.blocks or not all(t.thresholds.write_allowed for t in a.targets):
+        return None
+    if removed:
+        board = _without(board, removed)
+    # Choose a channel that actually depends on this slot in a multi-slot batch.
+    checks = ()
+    if plan and plan.slots:
+        checks = plan.counterfactuals[index].without_worst
+    elif proof:
+        comparisons = proof.geometry.get("counterfactuals", [])
+        if index < len(comparisons):
+            checks = comparisons[index]["without_worst"]
+    target = a.targets[0]
+    for i, check in enumerate(checks):
+        m = check["creepage"] if isinstance(check, dict) else asdict(check.creepage)
+        if m["state"] != "PASS":
+            target = a.targets[i]
+            break
+    return build_slider_payload(board, target, slots[index], board_sha256=a.sha,
+                                document=a.doc, fab=a.fab, other_slots=slots[:index]+slots[index+1:])
+
+
+def _output_path(path, project, config=None, receipt=None):
+    out = Path(path)
+    protected = [Path(project), config_file(Path(project), config)]
+    if receipt:
+        protected.append(Path(receipt))
+    if (out.is_symlink() or out.resolve() in {p.resolve() for p in protected}
+            or out.suffix.lower() in {".epro2", ".eprj3", ".epcb2", ".esch2", ".evar",
+                                      ".ecfg", ".bak", ".toml"} or out.is_dir()
+            or (out.exists() and out.stat().st_nlink > 1)):
+        raise OperationError("UNSAFE_OUTPUT")
+    return out
+
+
+def _save(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _evidence_kind(a):
+    """Only a matching, repository-pinned project entry can attest open-source origin."""
+    if ("synthetic" in a.project.source_path.parts
+            or a.project.metadata.get("evidence_kind") in ("SYNTHETIC", "SYNTHETIC(E1/E2)")):
+        return "SYNTHETIC(E1/E2)"
+    manifest = Path(__file__).resolve().parents[2] / "benchmarks/real_projects/MANIFEST.json"
+    if manifest.is_file():
+        data = json.loads(manifest.read_bytes())
+        entries = data.get("projects", []) if isinstance(data, dict) else data
+        for item in entries:
+            if (isinstance(item, dict) and item.get("sha256") == a.project.sha256
+                    and item.get("board_uuid") == a.board.board_uuid
+                    and all(item.get(k) for k in ("url", "commit", "license"))):
+                return "REAL_OPENSOURCE"
+    return "LOCAL_GEOMETRY"
+
+
+def _report(args):
+    from .receipt import read_receipt
+    from .report import render_html_report
+
+    start = perf_counter()
+    out = _output_path(args.out, args.project, args.config, args.receipt)
+    proof = read_receipt(args.receipt) if args.receipt else None
+    selected = args.board or (proof.geometry.get("board_uuid") if proof else None)
+    a = assess(args.project, args.config, selected)
+    if proof:
+        _check_receipt(a, proof)
+    plan = None if proof else a.plan()
+    payload = _slider(a, plan, proof, args.slot_index)
+    refused = bool(a.blocks or (plan and plan.status == "REFUSED"))
+    codes = list(dict.fromkeys([*a.codes, *(plan.refusal_codes if plan else ())]))
+    native_code = "NOT_RUN" if native.find_lceda_pro() else native.CLI_NOT_INSTALLED
+    html = render_html_report(
+        payload, title=a.board.title, status=a.geometry, evidence_kind=_evidence_kind(a),
+        native_code=native_code, findings=a.findings, codes=codes,
+        fixed=len(proof.added_records) if proof else 0, refused=int(refused),
+        elapsed_ms=round((perf_counter()-start)*1000), board_sha256=a.sha)
+    _save(out, html)
+    return result(a.geometry, codes, out=str(args.out), rows=len(payload["rows"]) if payload else 0)
+
+
+def _fix(args):
+    from .receipt import write_receipt
+
+    if args.apply:
+        _writable_project(args.project)
+    a = assess(args.project, args.config, args.board)
+    plan = a.plan()
+    if not args.apply or not plan or not plan.writable():
+        return preview(a, plan)
+    if args.receipt:
+        out = _output_path(args.receipt, args.project, args.config)
+        if out.exists():
+            raise OperationError("RECEIPT_EXISTS")
+        out.parent.mkdir(parents=True, exist_ok=True)
+    receipt, response = apply(a, plan, out_dir=args.out_dir)
+    if args.receipt:
+        # M5 has already persisted its unique, rollback-capable receipt.
+        try:
+            write_receipt(out, receipt)
+        except OSError as exc:
+            response.update(exit=2, codes=["RECEIPT_COPY_FAILED"], message=str(exc))
+        else:
+            response["receipt"] = str(out)
+    return response
+
+
+def _format_text(response):
+    lines = [response["status"] + "  " + " ".join(response["codes"])]
+    for name, value in response.get("checks", {}).items():
+        lines.append(f"{name}  {value}")
+    for f in response.get("findings", []):
+        pair = " ↔ ".join(f["air"]["pair"])
+        lines.append(f"{pair}  L{f['layer']}  {f['state']}")
+        for key in ("creep", "worst", "air"):
+            m = f[key]
+            lines.append(f"  {key}  {m['state']}  [{m['L']}, {m['U']}] / {m['req']} µm")
+    if "message" in response:
+        lines.append(response["message"])
+    return "\n".join(lines)
+
+
+def _parser():
+    parser = ArgumentParser(prog="creepguard", description="PCB 爬电距离与电气间隙检查",
+                            allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("doctor", "检查运行环境和原生客户端"),
-        ("inspect", "读取工程并检查隔离距离"),
-        ("fix", "规划开槽修复或说明拒改原因"),
+        ("inspect", "只读检查隔离距离"),
+        ("fix", "规划开槽修复，默认只预演"),
         ("verify", "复验几何结果和原生 DRC 证据"),
         ("rollback", "根据回执回滚修改"),
         ("report", "生成离线 HTML 报告"),
         ("mcp", "启动 MCP 标准输入输出服务"),
     ):
-        commands.add_parser(name, help=description, description=description)
+        sub = commands.add_parser(name, help=description, description=description, allow_abbrev=False)
+        if name not in ("doctor", "mcp"):
+            sub.add_argument("project", type=Path)
+        if name in ("inspect", "fix", "verify", "report"):
+            sub.add_argument("--config", type=Path)
+        if name in ("inspect", "fix", "report"):
+            sub.add_argument("--board")
+        if name in ("fix", "verify", "rollback", "report"):
+            sub.add_argument("--receipt", type=Path, required=name == "rollback")
+        if name == "doctor":
+            sub.add_argument("--json", action="store_true")
+        elif name == "inspect":
+            sub.add_argument("--format", choices=("json", "text"), default="json")
+            sub.add_argument("--out", type=Path)
+        elif name == "fix":
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--apply", action="store_true")
+            sub.add_argument("--out-dir", type=Path, help="写回时存放备份和回执")
+        elif name == "verify":
+            sub.add_argument("--before", type=Path)
+            sub.add_argument("--session", help="原生 DRC 目标会话 ID，需已打开并激活目标 PCB")
+            sub.add_argument("--require-native-drc", action="store_true")
+            sub.add_argument("--native-compare", action="store_true")
+            sub.add_argument("--manifest", type=Path)
+        elif name == "report":
+            sub.add_argument("--out", required=True, type=Path)
+            sub.add_argument("--slot-index", type=int, default=0, help="槽序号，从 0 开始")
+        elif name == "mcp":
+            sub.add_argument("--allow-root", type=Path, action="append")
+    return parser
 
-    parser.parse_args(argv)
-    print("UNMEASURED: not implemented yet (M1 skeleton)", file=sys.stderr)
-    return 2
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "mcp":
+        from .mcp import serve_stdio
+
+        try:
+            serve_stdio(allowed_roots=args.allow_root)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        return 0
+    if args.command == "report" and args.slot_index < 0:
+        parser.error("--slot-index must be non-negative")
+    try:
+        if args.command == "doctor":
+            response = doctor()
+        elif args.command == "inspect":
+            response = assess(args.project, args.config, args.board).inspection()
+        elif args.command == "fix":
+            response = _fix(args)
+        elif args.command == "verify":
+            response = verify(args.project, args.config, args.before, receipt=args.receipt,
+                              require_native_drc=args.require_native_drc, session_id=args.session,
+                              native_compare=args.native_compare, manifest=args.manifest)
+        elif args.command == "rollback":
+            response = rollback(args.project, args.receipt)
+        else:
+            response = _report(args)
+        text = (_format_text(response) if (args.command == "doctor" and not args.json)
+                or (args.command == "inspect" and args.format == "text")
+                else json.dumps(response, ensure_ascii=False, allow_nan=False))
+        if args.command == "inspect" and args.out:
+            _save(_output_path(args.out, args.project, args.config), text + "\n")
+            return response["exit"]
+    except Exception as exc:
+        response = failure(exc)
+        text = json.dumps(response, ensure_ascii=False)
+    print(text)
+    return response["exit"]
 
 
 if __name__ == "__main__":

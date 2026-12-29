@@ -19,6 +19,12 @@ from . import __version__
 
 CLI_NOT_INSTALLED = "CLI_NOT_INSTALLED"
 _EXIT = {"FAIL": 1, "UNMEASURED": 2, "PASS": 0}
+# A failed binding invalidates the requested verification, independently of
+# any local violations retained in geometry_status.
+UNBOUND_NATIVE = frozenset({
+    CLI_NOT_INSTALLED, "BOARD_IDENTITY_MISSING", "BOARD_IDENTITY_MISMATCH",
+    "PROJECT_IDENTITY_MISMATCH", "SESSION_MISMATCH", "DOC_SYNC_UNCONFIRMED",
+})
 
 
 def find_lceda_pro() -> str | None:
@@ -66,7 +72,15 @@ def _command(args: list[str], runner) -> dict:
     if not isinstance(result, dict) or result.get("ok") is not True:
         return _unmeasured("CLI_COMMAND_FAILED")
     value = result.get("value")
-    if not isinstance(value, dict) or value.get("ok") is not True:
+    # session list returns an array. Desktop doctor reports connected, whereas
+    # invoke must always carry an explicit business-level success flag.
+    if args == ["session", "list"]:
+        valid = isinstance(value, list)
+    elif args == ["doctor"] and isinstance(value, dict) and "connected" in value:
+        valid = value["connected"] is True and value.get("ok", True) is True
+    else:
+        valid = isinstance(value, dict) and value.get("ok") is True
+    if not valid:
         return _unmeasured("CLI_BUSINESS_FAILED")
     return {"status": "PASS", "code": "OK", "value": value, "command": argv}
 
@@ -159,7 +173,7 @@ def diff_drc_violations(before_items, after_items) -> dict:
 def _policy(geometry: str, native: str, reason: str) -> dict:
     if geometry not in _EXIT:
         raise ValueError("invalid geometry status")
-    if reason == CLI_NOT_INSTALLED:
+    if reason in UNBOUND_NATIVE:
         status = "UNMEASURED"
     else:
         status = next(s for s in _EXIT if s in (geometry, native))
@@ -167,28 +181,119 @@ def _policy(geometry: str, native: str, reason: str) -> dict:
             "native_status": native, "reason": reason, "code": reason}
 
 
+# IDMT_ProjectItem has a UUID, not a filesystem path. The desktop session
+# registry supplies the path and waitForReady(path) checks the focused project.
+# Never open, switch, save or close a document on the user's behalf.
+_VERIFY_JS = """
+const {session, targetBoardUuid} = __CLI__.args;
+const sessionId = session?.sessionId ?? null;
+const projectPath = session?.path ?? null;
+const out = {ok:true, sessionId, projectPath, boardUuid:null, docSynced:false};
+let projectUuid, tabId;
+async function onTarget() {
+    const project = await eda.dmt_Project.getCurrentProjectInfo();
+    const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+    out.boardUuid = doc?.documentType === 3 ? doc.uuid : null;
+    if (!project?.uuid || (projectUuid && project.uuid !== projectUuid) ||
+        (doc && doc.parentProjectUuid !== project.uuid)) {
+        out.projectPath = null;
+        return false;
+    }
+    if (out.boardUuid !== targetBoardUuid || !doc.tabId ||
+        (tabId && doc.tabId !== tabId)) return false;
+    projectUuid = project.uuid;
+    tabId = doc.tabId;
+    return true;
+}
+if (!sessionId || !projectPath || !await onTarget()) return out;
+try {
+    if (await eda.dmt_Project.waitForReady(projectPath, 5000) !== true) return out;
+    if (await eda.dmt_EditorControl.waitForDocumentReady(tabId, 10000) !== true) return out;
+} catch {
+    return out;
+}
+if (!await onTarget()) return out;
+const drc = await eda.pcb_Drc.checkDetailed();
+if (!await onTarget()) return out;
+return {...out, docSynced:true, drc};
+"""
+
+
+def _present(value):
+    return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
+
+
+def _project_key(path):
+    # Compare complete paths using the local platform's case and separator rules.
+    return os.path.normcase(os.path.abspath(path)) if _present(path) else None
+
+
 def verify_with_native_policy(geometry_status: str, *, require_native_drc: bool = False,
-                              runner=None) -> dict:
-    """Without a mandatory native check, only geometry affects the exit status."""
+                              runner=None, expected_project_path: str | Path | None = None,
+                              expected_board_uuid: str | None = None, session_id: str | None = None) -> dict:
+    """Accept live DRC evidence only for the requested session, project and synced PCB."""
+    path = (os.fspath(expected_project_path) if isinstance(expected_project_path, os.PathLike)
+            else expected_project_path)
+    identity = dict(expected_project_path=path, expected_board_uuid=expected_board_uuid,
+                    session_id=session_id, expected_session_id=session_id, actual_session_id=None,
+                    actual_project_path=None, actual_board_uuid=None, doc_synced=False)
+
+    def verdict(reason, state="UNMEASURED"):
+        return {**_policy(geometry_status, state, reason), "identity": identity}
+
     if not require_native_drc:
-        return _policy(geometry_status, "NOT_REQUESTED", "")
+        return verdict("", "NOT_REQUESTED")
     doctor = probe_doctor(runner)
+    if doctor["code"] == CLI_NOT_INSTALLED:
+        return verdict(CLI_NOT_INSTALLED)
+    if not all(map(_present, (session_id, path, expected_board_uuid))):
+        return verdict("BOARD_IDENTITY_MISSING")
     if doctor["status"] != "PASS":
-        return _policy(geometry_status, "UNMEASURED", doctor["code"])
-    # Read the active PCB without creating, saving or closing any session.
-    code = "return {ok:true,drc:await eda.pcb_Drc.checkDetailed()};"
-    result = _command(["invoke", "--code", code], runner)
+        return verdict(doctor["code"])
+
+    args = {"targetBoardUuid": expected_board_uuid}
+    # A supplied runner provides the whole invoke envelope. For the desktop
+    # transport obtain observed IDs from session list, never echo caller input.
+    if runner is None:
+        listing = _command(["session", "list"], None)
+        if listing["status"] != "PASS":
+            return verdict(listing["code"])
+        matches = [s for s in listing["value"] if isinstance(s, dict)
+                   and s.get("sessionId") == session_id and s.get("status") == "alive"]
+        if len(matches) != 1:
+            return verdict("SESSION_MISMATCH")
+        active = matches[0]
+        identity.update(actual_session_id=active["sessionId"], actual_project_path=active.get("path"))
+        if _project_key(active.get("path")) != _project_key(path):
+            return verdict("PROJECT_IDENTITY_MISMATCH")
+        args["session"] = {"sessionId": active["sessionId"], "path": active["path"]}
+    result = _command(["invoke", "--session", session_id, "--args", json.dumps(args),
+                       "--code", _VERIFY_JS], runner)
     if result["status"] != "PASS":
-        return _policy(geometry_status, "UNMEASURED", result["code"])
-    report = result["value"].get("drc")
+        return verdict(result["code"])
+    value = result["value"]
+    identity.update(actual_session_id=value.get("sessionId"), actual_project_path=value.get("projectPath"),
+                    actual_board_uuid=value.get("boardUuid"), doc_synced=value.get("docSynced") is True)
+    if value.get("sessionId") != session_id:
+        return verdict("SESSION_MISMATCH")
+    if _project_key(value.get("projectPath")) != _project_key(path):
+        return verdict("PROJECT_IDENTITY_MISMATCH")
+    if not _present(value.get("boardUuid")):
+        return verdict("BOARD_IDENTITY_MISSING")
+    if value["boardUuid"] != expected_board_uuid:
+        return verdict("BOARD_IDENTITY_MISMATCH")
+    if value.get("docSynced") is not True:
+        return verdict("DOC_SYNC_UNCONFIRMED")
+
+    report = value.get("drc")
     if not isinstance(report, dict) or "failedItems" not in report or not _items(report)[1]:
-        return _policy(geometry_status, "UNMEASURED", "DRC_INCOMPLETE")
+        return verdict("DRC_INCOMPLETE")
     rows, _ = _items(report)
     if report.get("state") == "failed" or rows:
-        return _policy(geometry_status, "FAIL", "DRC_FAIL")
+        return {**verdict("DRC_FAIL", "FAIL"), "drc": report}
     if report.get("state") != "passed" or report.get("totalCount") != 0:
-        return _policy(geometry_status, "UNMEASURED", "DRC_INCOMPLETE")
-    return _policy(geometry_status, "PASS", "")
+        return verdict("DRC_INCOMPLETE")
+    return {**verdict("", "PASS"), "drc": report}
 
 
 def native_compare_contract(geometry_status: str = "UNMEASURED", *, board_uuid: str = "",
