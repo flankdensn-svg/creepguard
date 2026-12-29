@@ -120,13 +120,19 @@ def _spacing(item: dict) -> float | None:
 def _items(data) -> tuple[list, bool]:
     if isinstance(data, dict):
         rows = data.get("violations", data.get("items"))
+        if not isinstance(rows, list):
+            return [], False
         failed = data.get("failedItems", 0)
-        count = data.get("totalCount", len(rows) if isinstance(rows, list) else None)
-        complete = (type(failed) is int and failed == 0 and isinstance(rows, list)
+        count = data.get("totalCount", len(rows))
+        complete = (type(failed) is int and failed == 0
                     and data.get("state", "passed") in ("passed", "failed")
                     and type(count) is int and count == len(rows))
-        return (rows if isinstance(rows, list) else []), complete
-    return list(data), True
+    elif isinstance(data, (list, tuple)):
+        rows, complete = data, True
+    else:
+        return [], False
+    items = [row for row in rows if isinstance(row, dict)]
+    return items, complete and len(items) == len(rows)
 
 
 def diff_drc_violations(before_items, after_items) -> dict:
@@ -286,9 +292,9 @@ def verify_with_native_policy(geometry_status: str, *, require_native_drc: bool 
         return verdict("DOC_SYNC_UNCONFIRMED")
 
     report = value.get("drc")
-    if not isinstance(report, dict) or "failedItems" not in report or not _items(report)[1]:
+    rows, complete = _items(report)
+    if not isinstance(report, dict) or "failedItems" not in report or not complete:
         return verdict("DRC_INCOMPLETE")
-    rows, _ = _items(report)
     if report.get("state") == "failed" or rows:
         return {**verdict("DRC_FAIL", "FAIL"), "drc": report}
     if report.get("state") != "passed" or report.get("totalCount") != 0:

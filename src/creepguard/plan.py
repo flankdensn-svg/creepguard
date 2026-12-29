@@ -26,6 +26,7 @@ from .fab import FabProfile, evaluate_slot_effectiveness
 from .log import Diagnostic, Document
 from .model import BoardIR, XY, parse_pcb_path
 from .rules import RULE_UNVERIFIED, SPEC_UNCONFIRMED, PairThresholds, trace_pair_thresholds
+from .selector import UNRESOLVED, resolve_creepage
 from .units import pcb_mm
 
 CLEARANCE_FAIL = "CLEARANCE_FAIL"
@@ -397,6 +398,29 @@ def _candidates(pair: _Pair, path: tuple[XY, ...], widths: tuple[float, ...]) ->
                     yield Slot((cx - dx, cy - dy), (cx + dx, cy + dy), width)
 
 
+def _check_native_creepage(board: BoardIR, target: PairTarget, notes: list[Diagnostic]) -> str | None:
+    """Check the signed target against the board without changing its provenance."""
+    pair = (target.net_a, target.net_b)
+    rule = resolve_creepage(board.rules, board.rule_selectors, notes, net_names=pair)
+    if rule is None:
+        return UNRESOLVED
+    try:
+        native = rule.creepage_mm
+    except ValueError:
+        native = None
+    required = target.thresholds.creepage.required_mm
+    label = f"{pair[0]} / {pair[1]} (CREEPAGE {rule.rule_name})"
+    if native is None or native < 0:
+        notes.append(Diagnostic(UNRESOLVED, f"{label}: missing or invalid creepageDistance"))
+        return UNRESOLVED
+    if required is None or required < native:
+        notes.append(Diagnostic("RULE_MISMATCH", f"{label}: target {required} mm below native {native} mm"))
+        return "RULE_MISMATCH"
+    if native == 0:
+        notes.append(Diagnostic("NATIVE_CREEPAGE_ZERO", f"{label}: retaining signed {required} mm"))
+    return None
+
+
 def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, board_sha256: str,
              fab: FabProfile = FabProfile(), keep_outs: Iterable[BaseGeometry] = (),
              document: Document | None = None) -> FixPlan:
@@ -415,7 +439,11 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                        chosen.worst if chosen else (), tuple(comparisons), tuple(dict.fromkeys(codes)),
                        tuple(suggestions), tuple(notes), board.board_uuid, rules, before.nominal)
 
-    reasons = []
+    # Malformed records can be dropped during parsing, before per-pair selection.
+    notes.extend(d for d in board.diagnostics if d.code == UNRESOLVED)
+    reasons = [d.code for d in notes]
+    has_native = (any(r.rule_type == "CREEPAGE" for r in board.rules)
+                  or any("CREEPAGE" in s.rule_key_value for s in board.rule_selectors))
     for t in targets:
         thresholds = t.thresholds
         if thresholds.write_allowed is not True:
@@ -425,6 +453,10 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                 reasons.extend(n.code for n in req.diagnostics
                                if n.code in (SPEC_UNCONFIRMED, UNKNOWN_DOMAIN))
             reasons.append(RULE_UNVERIFIED)
+        elif has_native:
+            code = _check_native_creepage(board, t, notes)
+            if code:
+                reasons.append(code)
     if reasons:
         return result("REFUSED", reasons)
     blocks = _board_blocks(board, fab)

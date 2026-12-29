@@ -114,23 +114,43 @@ def resolve_creepage(
     """Resolve native metadata for one query. A caller may supply richer scope matching."""
     nets = set(net_names)
 
-    def applies(selector: RuleSelector) -> bool:
+    def applies(selector: RuleSelector) -> bool | None:
+        """Only a well-formed, nonmatching scope can be ruled out."""
         if matches is not None:
             return matches(selector)
         scope = selector.rule_select
+        if scope is None:
+            return True
         if isinstance(scope, list):
             if len(scope) == 2 and scope[0] == "NET":
-                return scope[1] in nets
-            if len(scope) == 1:
-                scope = scope[0]
-        return scope in (None, "ALL", "GLOBAL", "DEFAULT")
+                name = scope[1]
+                return name in nets if isinstance(name, str) and name.strip() else None
+            if len(scope) != 1:
+                return None
+            scope = scope[0]
+        return True if scope in ("ALL", "GLOBAL", "DEFAULT") else None
 
-    candidates = [s for s in selectors if "CREEPAGE" in s.rule_key_value and applies(s)]
-    if candidates:
-        priority = min(s.rule_order for s in candidates)
-        best = [s.creepage_rule for s in candidates if s.rule_order == priority]
-        if best[0] is not None and all(rule == best[0] for rule in best):
-            return best[0]
+    candidates = []
+    unknown = None
+    for selector in selectors:
+        if "CREEPAGE" not in selector.rule_key_value:
+            continue
+        match = applies(selector)
+        if match:
+            candidates.append(selector)
+        elif match is None and (unknown is None or selector.rule_order < unknown.rule_order):
+            unknown = selector
+
+    priority = min((s.rule_order for s in candidates), default=None)
+    if unknown is not None and (priority is None or unknown.rule_order <= priority):
+        reason = f"{unknown.source_id}: unresolved CREEPAGE scope at ruleOrder {unknown.rule_order}"
+    elif candidates:
+        best = [s for s in candidates if s.rule_order == priority]
+        rule = best[0].creepage_rule
+        if (rule is not None and rule.rule_type == "CREEPAGE" and rule in rules
+                and all(s.creepage_rule == rule and s.rule_key_value["CREEPAGE"] == rule.rule_name
+                        for s in best)):
+            return rule
         reason = f"broken or conflicting CREEPAGE links at ruleOrder {priority}"
     else:
         defaults = [r for r in rules if r.rule_type == "CREEPAGE" and r.rule_state == "DEFAULT"]
