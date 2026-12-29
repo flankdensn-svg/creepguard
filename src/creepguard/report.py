@@ -168,12 +168,21 @@ background-image:radial-gradient(#ced9df 1px,transparent 1px);background-size:18
 #view:active{cursor:grabbing}svg path,svg polyline{vector-effect:non-scaling-stroke;stroke-linejoin:round}
 #nom{stroke:#5b6478;stroke-width:2;fill:#dbe2eb99}#min{stroke:#b07211;stroke-width:2;stroke-dasharray:5 4;fill:#fff9ed}
 #creep,#air{fill:none;stroke-width:4;stroke-linecap:round}#air{stroke:#176bce;stroke-width:2.5;stroke-dasharray:8 7}
-#width{width:100%;margin:15px 0}output{font:bold 23px monospace}#alert{background:#fff3d9;padding:12px;
+#width{width:100%;margin:12px 0 0}output{font:bold 23px monospace}#alert{background:#fff3d9;padding:12px;
 border-radius:6px;margin:14px 0;overflow-wrap:anywhere}#alert.ok{background:#e2f5f2}
-.metric{border-top:1px solid #dae2e7;padding:12px 0 6px}.metric p{font:600 16px/1.8 monospace}
-#pair,#codes,#hash,td{overflow-wrap:anywhere}#codes{margin-top:8px;color:#8b4b00}
+#ticks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:6px 0 12px}
+#ticks button{font-size:13px;padding:6px 2px}#ticks button:first-child{grid-column:1/-1}
+#rule,#tickHint{margin-top:12px}#proof{margin-top:14px;border-top:1px solid #dae2e7;padding-top:10px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:8px;margin-top:8px}
+.metric{background:#f5f8fa;border-radius:6px;padding:10px}.metric p{font:600 15px/1.8 monospace}
+.metric small{display:block}#sources{color:#176bce}
+#pair,#sources,#codes,#hash,#basis,td{overflow-wrap:anywhere}#codes{margin-top:8px;color:#8b4b00}
 table{width:100%;border-collapse:collapse;margin:10px 0;text-align:left;font-size:14px}
 td,th{padding:9px;border-bottom:1px solid #e3e9ed;min-width:130px}th{color:#506a78}
+#trace td,#trace th{min-width:0;font-size:13px;vertical-align:top;padding:8px 6px}
+#trace th{white-space:nowrap}#trace td[rowspan]{min-width:105px;background:#f5f8fa}
+#trace td.ref{min-width:180px}#trace td.kind{white-space:nowrap}
+#trace tr.group{border-top:2px solid #b7ccd4}#trace small{display:block;margin-top:4px}
 @media(max-width:850px){#lab{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}
 #view{height:270px}section{padding:14px}.bar{gap:6px}}
 </style></head><body>
@@ -202,19 +211,37 @@ REAL_OPENSOURCE 已核验来源 · SYNTHETIC(E1/E2) 合成 · LOCAL_GEOMETRY 本
 <label><input type="checkbox" checked data-id="cuts">槽轮廓 · 实线名义 / 虚线最坏</label>
 <label><input type="checkbox" checked data-id="creep">沿面</label>
 <label style="color:#176bce"><input type="checkbox" checked data-id="air">空气</label>
-<button id="reset">复位视图</button></div><small>滚轮缩放，拖动平移。模拟仅改变所选槽，其他槽保留。顶部为当前板结果。</small></div>
+<button id="reset">复位视图</button></div><small>滚轮缩放，拖动平移。模拟仅改变所选槽，其他槽保留。顶部为当前板结果。</small>
+<div id="proof"><div class="row"><h2>路径证明</h2><strong id="sources"></strong></div>
+<div class="metrics">
+<div class="metric">Creepage · 沿面 <b id="surfaceState"></b><p id="surfaceRange"></p>
+<small id="surfaceUm"></small><small id="both"></small></div>
+<div class="metric">Clearance · 空气 <b id="gapState"></b><p id="gapRange"></p><small id="gapUm"></small></div>
+</div><small>距离区间 [L, U] / 要求值</small></div></div>
 <div><div class="row"><label for="width">名义槽宽</label><output id="value" for="width"></output></div>
-<input type="range" id="width" min="600" max="2400" step="50" value="1200">
+<input type="range" id="width" min="600" max="2400" step="50" value="1200" list="marks" aria-describedby="tickHint">
+<datalist id="marks"><option value="950"></option><option value="1000"></option>
+<option value="1200"></option><option value="1500"></option><option value="1700"></option></datalist>
 <div class="row hint"><span>0.60 mm</span><span>37 档 · 0.05 mm</span><span>2.40 mm</span></div>
+<p class="hint" id="tickHint">默认工艺参考刻度 · 点击跳到对应槽宽</p>
+<div id="ticks">
+<button data-width="950">0.95 mm 不可制造</button>
+<button data-width="1000">1.00 mm PD2下限</button><button data-width="1200">1.20 mm PD2+±0.2</button>
+<button data-width="1500">1.50 mm PD3下限</button><button data-width="1700">1.70 mm PD3+±0.2</button>
+</div>
 <button id="original">恢复候选宽度</button>
 <p class="hint" id="rule"></p><p id="alert" role="status"></p>
-<div class="metric">Creepage · 沿面 <b id="surfaceState"></b><p id="surfaceRange"></p><small id="both"></small></div>
-<div class="metric">Clearance · 空气 <b id="gapState"></b><p id="gapRange"></p></div>
 <small id="basis"></small></div></div></section>
 <section><h2>当前板测量明细</h2><p class="hint">距离区间 [L, U] 与要求值，单位 mm。裕量取各项下界减要求值的最小值。</p>
 <div style="overflow:auto"><table><thead><tr><th>网络对 / 层</th><th>沿面 · 名义</th><th>沿面 · 最坏</th>
 <th>空气间隙</th></tr></thead><tbody id="list"></tbody></table></div>
 <p id="codes"></p><small id="hash"></small></section>
+<section><h2>规则溯源表</h2>
+<p class="hint">每组列出沿面、空气和计槽门槛。签核值来自网络对配置，导体标识对应同层最近空气路径的两个端点。</p>
+<div style="overflow:auto"><table id="trace"><thead><tr>
+<th>网络对 / 层</th><th>指标</th><th>required_mm</th><th>source_kind</th><th>source_ref</th>
+<th>verified_status</th><th>spec_confirmed</th><th>source_a ↔ source_b</th>
+</tr></thead><tbody id="rules"></tbody></table></div></section>
 </main>@DATA@
 <script nonce="@NONCE@">
 'use strict';
@@ -223,16 +250,37 @@ const data=JSON.parse(el('slider-data').textContent), meta=JSON.parse(el('summar
 const mm=(u,d=3)=>Number.isFinite(u)?(u/1000).toFixed(d):'—';
 const tone=s=>s==='PASS'?'pass':s==='FAIL'?'fail':'warn';
 const range=m=>'['+mm(m.L)+', '+mm(m.U)+'] / '+mm(m.req);
+const sources=f=>f?.source_a && f.source_b ? f.source_a+' ↔ '+f.source_b : '—';
+function cell(tr,text,style='',span=1){
+  const td=document.createElement('td');
+  td.textContent=text??'—';td.className=style;td.rowSpan=span;tr.append(td);
+  return td;
+}
 for(const id of ['title','status','evidence','violations','fixed','refused','elapsed'])put(id,meta[id]);
 el('status').className=tone(meta.status);
 put('native','原生 DRC · UNMEASURED / '+meta.native);
 put('margin',mm(meta.margin));put('codes',meta.codes.join(' · '));put('hash','SHA-256  '+meta.hash);
 for(const f of meta.findings){
-  const tr=document.createElement('tr');
-  const cell=(t,c='')=>{const td=document.createElement('td');td.textContent=t;td.className=c;tr.append(td)};
-  cell(f.air.pair.join(' ↔ ')+' / L'+f.layer);
-  for(const m of [f.creep,f.worst,f.air])cell(m.state+' '+range(m),tone(m.state));
+  const tr=document.createElement('tr'), pair=f.air.pair.join(' ↔ ')+' / L'+f.layer;
+  cell(tr,pair);
+  for(const m of [f.creep,f.worst,f.air])cell(tr,m.state+' '+range(m),tone(m.state));
   el('list').append(tr);
+  if(!f.thresholds)continue;
+  for(const key of ['creepage','clearance','x_groove']){
+    const rule=f.thresholds[key], row=document.createElement('tr'), first=key==='creepage';
+    if(first){row.className='group';cell(row,pair,'',3)}
+    cell(row,rule.metric,'kind');
+    cell(row,Number.isFinite(rule.required_mm)?rule.required_mm.toFixed(3):'—');
+    cell(row,rule.source_kind);
+    const ref=cell(row,rule.source_ref||'—','ref');
+    for(const d of rule.diagnostics){
+      if(d.code!=='NATIVE_CREEPAGE')continue;
+      const note=document.createElement('small');note.textContent=d.code+' · '+d.message;ref.append(note);
+    }
+    cell(row,rule.verified_status,rule.usable?'pass':'warn');
+    if(first){cell(row,f.spec_confirmed,'',3);cell(row,sources(f),'',3)}
+    el('rules').append(row);
+  }
 }
 el('lab').hidden=!data;el('empty').hidden=!!data;
 if(data){
@@ -267,12 +315,15 @@ if(data){
   svg.onlostpointercapture=svg.onpointercancel=svg.onpointerup=()=>{drag=null};
   for(const c of document.querySelectorAll('[data-id]'))c.onchange=()=>{el(c.dataset.id).style.display=c.checked?'':'none'};
   put('pair',base.air.pair.join(' ↔ ')+' / L'+rule.layer);
-  put('rule',rule.pd+' 计槽门槛 '+mm(rule.x,2)+' mm · 工艺下限 '+mm(rule.min,2)+' mm');
+  const selected=meta.findings.find(f=>f.layer===rule.layer && f.air.pair.every((net,i)=>net===base.air.pair[i]));
+  put('sources','最近空气路径 · '+sources(selected));
+  put('rule','当前配置 · '+rule.pd+' 计槽门槛 '+mm(rule.x,2)+' mm · 工艺下限 '+mm(rule.min,2)+' mm');
   put('basis','沿面依据 '+rule.basis+' · 候选宽度 '+mm(slot.width,2)+' mm');
   put('worstMode','最坏加工公差 w−'+mm(rule.tol,2));
   function draw(){
     const r=rows.find(row=>row.w===slider.valueAsNumber), s=mode==='base'?base:r[mode];
     for(const b of document.querySelectorAll('[data-mode]'))b.setAttribute('aria-pressed',String(mode===b.dataset.mode));
+    for(const b of document.querySelectorAll('[data-width]'))b.setAttribute('aria-pressed',String(mode!=='base'&&Number(b.dataset.width)===r.w));
     for(const k of ['nom','min'])el(k).setAttribute('d',mode==='base'?'':path(r[k].outline));
     for(const k of ['creep','air'])el(k).setAttribute('points',s[k].pathU.map(pt).join(' '));
     el('creep').setAttribute('stroke',s.creep.state==='PASS'?'#008161':s.creep.state==='FAIL'?'#d82c40':'#aa6c0a');
@@ -285,11 +336,14 @@ if(data){
     el('alert').className=!codes.length&&r.min.width>=rule.x?'ok':'';
     put('both','名义 '+r.nom.creep.state+' / 最坏 '+r.min.creep.state);
     for(const [key,m] of [['surface',s.creep],['gap',s.air]]){
-      put(key+'State',m.state);el(key+'State').className=tone(m.state);put(key+'Range',range(m));
+      put(key+'State',m.state);el(key+'State').className=tone(m.state);
+      put(key+'Range',range(m)+' mm');
+      put(key+'Um','(['+(m.L??'—')+', '+(m.U??'—')+'] / '+(m.req??'—')+' µm)');
     }
   }
   el('original').onclick=()=>{slider.value=String(num(slot.width));mode='nom';draw()};
   slider.oninput=()=>{if(mode==='base')mode='nom';draw()};
+  for(const b of document.querySelectorAll('[data-width]'))b.onclick=()=>{slider.value=b.dataset.width;slider.oninput()};
   for(const b of document.querySelectorAll('[data-mode]'))b.onclick=()=>{mode=b.dataset.mode;draw()};
   el('original').click();
 }

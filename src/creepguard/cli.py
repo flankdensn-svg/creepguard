@@ -8,7 +8,7 @@ import json
 import math
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
 from itertools import combinations
 from pathlib import Path
@@ -110,6 +110,7 @@ class Assessment:
     blocks: list[str]
     geometry: str
     codes: list[str]
+    display_findings: list[dict] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def inspection(self):
         return result(self.geometry, self.codes, findings=self.findings, units="um",
@@ -167,7 +168,7 @@ def _targets(board, domains, cfg, blocks):
             matched.add(rule)
             threshold = resolve_pair_thresholds(rule, cfg.standard, native_mm)
             for layer in sorted(faces):
-                targets.append(PairTarget(a, b, threshold, layer))
+                targets.append((PairTarget(a, b, threshold, layer), rule.spec_confirmed))
     if any(rule not in matched for rule in cfg.pairs):
         blocks.append("MISSING_CONDUCTOR")
     return targets
@@ -176,14 +177,14 @@ def _targets(board, domains, cfg, blocks):
 def _measure(board, targets, doc, fab, codes):
     from shapely import union_all
 
-    from .air import compute_clearance
+    from .air import _attribute_clearance, compute_clearance
     from .creep import measure_pair_both_distances
     from .plan import _existing_cuts
     from .report import _metric
     from .rules import trace_pair_thresholds
 
     cuts = _existing_cuts(board, fab, doc)
-    findings = []
+    findings, contacts = [], []
     for t in targets:
         req = t.thresholds
         a, b = (union_all([c.geom for c in board.copper
@@ -207,6 +208,8 @@ def _measure(board, targets, doc, fab, codes):
             air = compute_clearance(a, b, req.clearance.required_mm, **labels)
             nom = worst = dict(pair=[t.net_a, t.net_b], L=None, U=None, pathU=[],
                                req=None, state="UNMEASURED")
+        air = _attribute_clearance(air, board.copper)
+        contacts.append(air)
         gap = _metric(air, req.clearance, [air.point_a, air.point_b])
         if gap["state"] == "FAIL":
             codes.append("CLEARANCE_FAIL")
@@ -215,7 +218,7 @@ def _measure(board, targets, doc, fab, codes):
         findings.append(dict(layer=t.layer_id, air=gap, creep=nom, worst=worst,
                              thresholds=trace_pair_thresholds(req),
                              state=_state([m["state"] for m in (gap, nom, worst)])))
-    return findings
+    return findings, contacts
 
 
 def assess(project, config=None, board=None) -> Assessment:
@@ -254,17 +257,24 @@ def assess(project, config=None, board=None) -> Assessment:
     notes = [*loaded.diagnostics, *pcb.diagnostics, *domains.diagnostics,
              *(d for page in pages for d in page.diagnostics)]
     blocks.extend(d.code for d in notes if d.code not in ("DOMAIN_HINT", "DUPLICATE_RECORD"))
-    targets = _targets(pcb, domains, cfg, blocks)
+    configured = _targets(pcb, domains, cfg, blocks)
+    targets = [target for target, _ in configured]
     codes = list(blocks)
-    findings = _measure(pcb, targets, doc, fab, codes)
+    findings, contacts = _measure(pcb, targets, doc, fab, codes)
     states = [f["state"] for f in findings]
     if blocks or not findings:
         states.append("UNMEASURED")
     if domains.bypass_shorts:
         states.append("FAIL")
-    return Assessment(loaded, pcb, doc, source, loaded.source_hashes[name], cfg_path,
-                      cfg_sha, fab, targets, findings, list(dict.fromkeys(blocks)),
-                      _state(states), list(dict.fromkeys(codes)))
+    assessment = Assessment(loaded, pcb, doc, source, loaded.source_hashes[name], cfg_path,
+                            cfg_sha, fab, targets, findings, list(dict.fromkeys(blocks)),
+                            _state(states), list(dict.fromkeys(codes)))
+    # Keep presentation fields out of inspect/verify JSON, rule snapshots and plan IDs.
+    # Match by target order: multiple operating states can share a pair and layer.
+    assessment.display_findings = [
+        dict(f, source_a=air.source_a, source_b=air.source_b, spec_confirmed=confirmed)
+        for f, air, (_, confirmed) in zip(findings, contacts, configured, strict=True)]
+    return assessment
 
 
 def _finite(value):
@@ -388,7 +398,7 @@ def _baseline(a, before, config, receipt):
         # The M5 transaction added only these cuts. Re-evaluate the same targets
         # in the same units instead of mixing raw mm receipt rows with C08 µm.
         board = _without(a.board, {r["outer"]["id"] for r in receipt.added_records})
-        old = _measure(board, a.targets, a.doc, a.fab, [])
+        old, _ = _measure(board, a.targets, a.doc, a.fab, [])
     return old_hash, old, items
 
 
@@ -405,6 +415,13 @@ def _native_project_path(project: LoadedProject) -> str | None:
 
 def verify(project, config=None, before=None, *, require_native_drc=False,
            native_compare=False, manifest=None, receipt=None, session_id=None):
+    response, _ = _verify(project, config, before, require_native_drc=require_native_drc,
+                          native_compare=native_compare, manifest=manifest, receipt=receipt,
+                          session_id=session_id)
+    return response
+
+
+def _verify(project, config, before, *, require_native_drc, native_compare, manifest, receipt, session_id):
     from .receipt import read_receipt
 
     proof = read_receipt(receipt) if receipt else None
@@ -469,7 +486,7 @@ def verify(project, config=None, before=None, *, require_native_drc=False,
             diff["drc"] = {"status": "UNMEASURED", "code": "DRC_INCOMPLETE"}
     return result(a.geometry, [*a.codes, *reasons], status=status, exit_code=_EXIT[status],
                   geometry_status=a.geometry, native_status=drc["status"], drc=drc, diff=diff,
-                  comparison=comparison, board_uuid=a.board.board_uuid)
+                  comparison=comparison, board_uuid=a.board.board_uuid), a
 
 
 def _slider(a, plan, proof, index):
@@ -572,7 +589,7 @@ def _report(args):
     native_code = "NOT_RUN" if native.find_lceda_pro() else native.CLI_NOT_INSTALLED
     html = render_html_report(
         payload, title=a.board.title, status=a.geometry, evidence_kind=_evidence_kind(a),
-        native_code=native_code, findings=a.findings, codes=codes,
+        native_code=native_code, findings=a.display_findings, codes=codes,
         fixed=len(proof.added_records) if proof else 0, refused=int(refused),
         elapsed_ms=round((perf_counter()-start)*1000), board_sha256=a.sha)
     _save(out, html)
@@ -587,7 +604,7 @@ def _fix(args):
     a = assess(args.project, args.config, args.board)
     plan = a.plan()
     if not args.apply or not plan or not plan.writable():
-        return preview(a, plan)
+        return preview(a, plan), a, plan
     if args.receipt:
         out = _output_path(args.receipt, args.project, args.config)
         if out.exists():
@@ -602,19 +619,95 @@ def _fix(args):
             response.update(exit=2, codes=["RECEIPT_COPY_FAILED"], message=str(exc))
         else:
             response["receipt"] = str(out)
-    return response
+    return response, a, plan
 
 
-def _format_text(response):
-    lines = [response["status"] + "  " + " ".join(response["codes"])]
+_DISTANCES = (("creep", "creepage nominal"), ("worst", "creepage worst"), ("air", "clearance"))
+
+
+def _mm(um):
+    return "—" if um is None else f"{um / 1000:.3f}"
+
+
+def _interval(m):
+    return f"[{_mm(m['L'])}, {_mm(m['U'])}]"
+
+
+def _pair_label(f):
+    return f"{' ↔ '.join(f['air']['pair'])}  L{f['layer']}  {f['source_a']} ↔ {f['source_b']}"
+
+
+def _inspection_lines(findings):
+    states = [f["state"] for f in findings]
+    yield "summary: " + " / ".join(f"{states.count(s)} {s}" for s in ("FAIL", "PASS", "UNMEASURED"))
+    priority = tuple(_EXIT)
+    for f in sorted(findings, key=lambda f: priority.index(f["state"])):
+        yield f"{f['state']}  {_pair_label(f)}"
+        for key, label in _DISTANCES:
+            m = f[key]
+            line = f"  {label:<17} {m['state']}  {_interval(m)} / {_mm(m['req'])} mm"
+            if m["state"] == "FAIL":
+                line += f"  margin={_mm(m['L'] - m['req'])} mm"
+            yield line
+
+
+def _fix_lines(a, plan):
+    from .report import _metric
+
+    def xy(p):
+        return f"({p[0]:.3f}, {p[1]:.3f})"
+
+    def reading(m):
+        value = _mm(m["L"]) if m["L"] == m["U"] else _interval(m)
+        return f"{value} mm {m['state']}"
+
+    if plan:
+        for i, slot in enumerate(plan.slots, 1):
+            yield (f"slot {i}  start={xy(slot.start)} mm  end={xy(slot.end)} mm  "
+                   f"width={slot.width_mm:.3f} mm")
+    # A clearance refusal short-circuits planning. The assessment still has both
+    # creepage measurements, and there is no hypothetical after-state to claim.
+    for i, f in enumerate(a.display_findings):
+        after = {}
+        if plan and plan.after_nominal:
+            n, w = plan.after_nominal[i], plan.after_worst[i]
+            req = a.targets[i].thresholds
+            after = {"creep": _metric(n.creepage, req.creepage, ()),
+                     "worst": _metric(w.creepage, req.creepage, ()),
+                     "air": _metric(n.clearance, req.clearance, ())}
+        if f["state"] != "FAIL" and not any(
+                m[k] != f[key][k] for key, m in after.items() for k in ("L", "U", "state")):
+            continue
+        yield _pair_label(f) + ("  before → after (计划值)" if after else "  before")
+        for key, label in _DISTANCES:
+            change = f" → {reading(after[key])}" if after else ""
+            if key == "air":
+                label += " nominal/worst"
+            yield f"  {label:<23} {reading(f[key])}{change}"
+    if plan:
+        for shift in plan.shift_suggestions:
+            direction = xy(shift.direction) if shift.direction else "待定"
+            yield (f"移件建议  {shift.net_a} ↔ {shift.net_b}  {shift.net_b} 沿 {direction} "
+                   f"至少移动 {shift.min_shift_mm:.3f} mm")
+
+
+def _format_text(response, command, assessment=None, plan=None):
+    lines = []
+    status = response["status"]
+    if assessment is not None and command in ("inspect", "verify"):
+        lines.extend(_inspection_lines(assessment.display_findings))
+        status = f"status={status}"
+    if "native_status" in response:
+        status += f"  geometry={response['geometry']}  native_status={response['native_status']}"
+    if "geometry_before" in response:
+        status += f"  geometry_before={response['geometry_before']}"
+    lines.append(status + "  " + " ".join(response["codes"]))
+    if assessment is not None and command == "fix":
+        lines.extend(_fix_lines(assessment, plan))
+    if "receipt" in response:
+        lines.append(f"receipt={response['receipt']}")
     for name, value in response.get("checks", {}).items():
         lines.append(f"{name}  {value}")
-    for f in response.get("findings", []):
-        pair = " ↔ ".join(f["air"]["pair"])
-        lines.append(f"{pair}  L{f['layer']}  {f['state']}")
-        for key in ("creep", "worst", "air"):
-            m = f[key]
-            lines.append(f"  {key}  {m['state']}  [{m['L']}, {m['U']}] / {m['req']} µm")
     if "message" in response:
         lines.append(response["message"])
     return "\n".join(lines)
@@ -638,6 +731,8 @@ def _parser():
             sub.add_argument("project", type=Path)
         if name in ("inspect", "fix", "verify", "report"):
             sub.add_argument("--config", type=Path)
+        if name in ("inspect", "fix", "verify"):
+            sub.add_argument("--format", choices=("json", "text"), default="json")
         if name in ("inspect", "fix", "report"):
             sub.add_argument("--board")
         if name in ("fix", "verify", "rollback", "report"):
@@ -645,7 +740,6 @@ def _parser():
         if name == "doctor":
             sub.add_argument("--json", action="store_true")
         elif name == "inspect":
-            sub.add_argument("--format", choices=("json", "text"), default="json")
             sub.add_argument("--out", type=Path)
         elif name == "fix":
             mode = sub.add_mutually_exclusive_group()
@@ -680,30 +774,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "report" and args.slot_index < 0:
         parser.error("--slot-index must be non-negative")
+    as_text = getattr(args, "format", None) == "text"
+    assessment = plan = None
     try:
         if args.command == "doctor":
             response = doctor()
         elif args.command == "inspect":
-            response = assess(args.project, args.config, args.board).inspection()
+            assessment = assess(args.project, args.config, args.board)
+            response = assessment.inspection()
         elif args.command == "fix":
-            response = _fix(args)
+            response, assessment, plan = _fix(args)
         elif args.command == "verify":
-            response = verify(args.project, args.config, args.before, receipt=args.receipt,
-                              require_native_drc=args.require_native_drc, session_id=args.session,
-                              native_compare=args.native_compare, manifest=args.manifest)
+            response, assessment = _verify(
+                args.project, args.config, args.before, receipt=args.receipt,
+                require_native_drc=args.require_native_drc, session_id=args.session,
+                native_compare=args.native_compare, manifest=args.manifest)
         elif args.command == "rollback":
             response = rollback(args.project, args.receipt)
         else:
             response = _report(args)
-        text = (_format_text(response) if (args.command == "doctor" and not args.json)
-                or (args.command == "inspect" and args.format == "text")
+        text = (_format_text(response, args.command, assessment, plan)
+                if as_text or (args.command == "doctor" and not args.json)
                 else json.dumps(response, ensure_ascii=False, allow_nan=False))
         if args.command == "inspect" and args.out:
             _save(_output_path(args.out, args.project, args.config), text + "\n")
             return response["exit"]
     except Exception as exc:
         response = failure(exc)
-        text = json.dumps(response, ensure_ascii=False)
+        text = _format_text(response, args.command) if as_text else json.dumps(response, ensure_ascii=False)
     print(text)
     return response["exit"]
 

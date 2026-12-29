@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from math import dist, isfinite, inf
 from typing import TypeAlias
 
@@ -11,7 +12,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
 
 from .log import Diagnostic
-from .model import XY
+from .model import CopperFeature, XY
 
 Layer: TypeAlias = int | str
 LayerId: TypeAlias = Layer | tuple[Layer, Layer]
@@ -77,6 +78,32 @@ class AirMeasurement:
     source_b: str
     state: str
     diagnostics: tuple[Diagnostic, ...]
+
+
+def _attribute_clearance(air: AirMeasurement, copper: Sequence[CopperFeature]) -> AirMeasurement:
+    """Resolve union contact points against the original, unrounded copper on each net."""
+    def source(net: str, xy: XY | None) -> str:
+        if xy is None:
+            return ""
+        point = Point(xy)
+        candidates = (c for c in copper if c.layer_id == air.layer_id and c.net_name == net
+                      and not c.geom.is_empty)
+        # Several features may share the contact. Prefer a traceable component on ties.
+        feature = min(candidates, default=None, key=lambda c: (
+            c.geom.distance(point), not c.source_id, not c.component_ref,
+            c.component_ref or "", c.source_type, c.source_id))
+        if feature and feature.source_id:
+            if feature.component_ref:
+                # Footprint primitives already carry the instance ID, e.g. J1:pad1.
+                local = feature.source_id.removeprefix(feature.component_ref + ":")
+                return f"{feature.component_ref}.{local}"
+            if feature.source_type:
+                return f"{feature.source_type}:{feature.source_id}"
+            return feature.source_id
+        return f"L{air.layer_id}@({xy[0]:.3f}, {xy[1]:.3f}) mm"
+
+    return replace(air, source_a=source(air.net_a, air.point_a),
+                   source_b=source(air.net_b, air.point_b))
 
 
 def _cross_layer(layer_id: LayerId) -> bool:

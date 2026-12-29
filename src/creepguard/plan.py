@@ -19,7 +19,7 @@ from shapely import STRtree, union_all
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
-from .air import AirMeasurement, compute_clearance
+from .air import AirMeasurement, _attribute_clearance, compute_clearance
 from .creep import CreepMeasurement, SlotInput, measure_pair_both_distances
 from .domain import UNKNOWN_DOMAIN
 from .fab import FabProfile, evaluate_slot_effectiveness
@@ -310,12 +310,15 @@ class _Pair:
     target: PairTarget
     a: BaseGeometry
     b: BaseGeometry
+    air: AirMeasurement
 
     def labels(self) -> dict:
         t = self.target
-        return dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, tol_mm=t.air_tol_mm)
+        return dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, tol_mm=t.air_tol_mm,
+                    source_a=self.air.source_a, source_b=self.air.source_b)
 
-    def suggestion(self, air: AirMeasurement) -> ShiftSuggestion:
+    def suggestion(self) -> ShiftSuggestion:
+        air = self.air
         a, b = air.point_a, air.point_b
         if a == b:
             a, b = self.a.centroid.coords[0], self.b.centroid.coords[0]
@@ -440,13 +443,16 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                 for net in (t.net_a, t.net_b))
         if a.is_empty or b.is_empty:
             return result("REFUSED", ["MISSING_CONDUCTOR"])
-        pair = _Pair(t, a, b)
-        pairs.append(pair)
         required = t.thresholds.clearance.required_mm
-        air = compute_clearance(a, b, required, **pair.labels())
+        # Cuts never alter the copper. Resolve the contacts once for the entire search.
+        air = compute_clearance(a, b, required, net_a=t.net_a, net_b=t.net_b,
+                                layer_id=t.layer_id, tol_mm=t.air_tol_mm)
+        air = _attribute_clearance(air, board.copper)
+        pair = _Pair(t, a, b, air)
+        pairs.append(pair)
         air_checks.append(PairCheck(air, None))
         if air.lower_mm < required or air.upper_mm < required:
-            shifts.append(pair.suggestion(air))
+            shifts.append(pair.suggestion())
     if shifts:
         before = _Batch((), tuple(air_checks), tuple(air_checks), ())
         return result("REFUSED", [CLEARANCE_FAIL], suggestions=shifts)
