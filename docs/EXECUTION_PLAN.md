@@ -10,7 +10,7 @@
 
 ## 一、不可违背的红线（L1/L2）
 
-1. **严禁宣称“嘉立创原生只能测直线”**：官方 `.epcb2` 规则格式 `TRuleContext`（`https://prodocs.lceda.cn/cn/format/schemas/t-rule-context/`）已定义 `CREEPAGE`（`creepageDistance`、`ignoreLayer`、`unit`）。格式支持不等于实机 DRC 功能已验证；本工具读取并尊重原生 `CREEPAGE` 规则，并与实机原生 DRC 做同板同规则对照。
+1. **严禁在缺乏实测时断言原生 DRC 的能力边界**。官方 `.epcb2` [规则格式](https://prodocs.lceda.cn/cn/format/schemas/t-rule-context/)已定义 `TRuleContext.CREEPAGE`（`creepageDistance`、`ignoreLayer`、`unit`）。本工具读取并尊重原生规则，客户端实际行为须经同板同规则对照验证。
 2. **Creepage 与 Clearance 必须独立计算、独立判定**：开槽只延长沿面爬电路径，同面导体间空中电气间隙仍可跨槽直达；严禁混淆或同步变绿。
 3. **严禁混算 `TRuleContext` 单位与 PCB 几何单位**：
    - `rule_mm(x) = 0.254 * x`（`TRuleContext` 长度 `1 单位 = 10 mil = 0.254 mm`，`unit` 仅控制显示）；

@@ -1,21 +1,57 @@
-# CreepGuard 1.0.0 · M7 验收记录
+# CreepGuard 1.0.0 · M7 验收与 I01–I09 回归记录
 
 #嘉立创EDA AI生态热身赛
 
-**合成闭环已通过，G4 真实隔离工程仍为 0 / 3。** 本机未探测到 `lceda-pro`，实机原生 DRC 对照为 **`UNMEASURED / CLI_NOT_INSTALLED`**。合成板的几何结果只适用于给定的测试条件。
+**合成闭环已通过，G4 合格真实隔离 `.eprj3` 仍为 0 / 3。** 既有探测未找到 `lceda-pro`，实机原生 DRC 对照为 **`UNMEASURED / CLI_NOT_INSTALLED`**。合成板的几何结果只适用于给定的测试条件。
+
+[离线总览脚本](benchmarks/verify_all.py) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md) · [三分钟演示分镜](docs/DEMO_SCRIPT.md) · [操作手册](skills/creepguard/SKILL.md)
+
+测试总数详见最新 `pytest -q` 输出。下列历史批次、定向回归及脚本演练分别记录，不累加为全量测试数。
 
 ## 验收范围
 
-| 目标 | 本次证据 | 结论 |
+| 目标 | 已有证据 | 结论 |
 | --- | --- | --- |
-| G1 工程与规则读取 | 3 份 `.epro2` 离线校验。3 套合成 `.eprj3` 读取原理图、封装、焊盘网络和隔离关系。继电器板从 `RULE_SELECTOR` 关联 `RULE.CREEPAGE` | 合成解析与单位断言通过。真实工程本轮只核对原包身份 |
+| G1 工程与规则读取 | 3 份 `.epro2` 离线校验与覆铜解析回归。3 套合成 `.eprj3` 读取原理图、封装、焊盘网络和隔离关系。继电器板从 `RULE_SELECTOR` 关联 `RULE.CREEPAGE` | 合成解析与单位断言通过。真实归档不计入隔离板实测 |
 | G2 双距独立判定 | 继电器板 12 个跨域网络对，反激板 2 对，PoE 板 1 对。分别检查空气、名义沿面和最坏沿面 | E1/E2 目标断言通过，含窄槽桥接与仅空气不足 |
 | G3 修复、拒改与回滚 | 预演不写盘，写回后重读槽、核对回执及备份，复算后逐字节回滚。两套反例均拒写 | E1/E2 闭环通过 |
 | G4 复验与交付 | 37 档 HTML 数据、缺客户端的严格复验返回码已测。合格真实隔离 `.eprj3` 尚缺 3 套，原生同板对照和制造文件未测 | **未达标** |
 
-## 执行记录
+## I01–I08 已有回归证据
 
-本次在 Windows、Python 3.11 环境按 V2 权限执行。命令从仓库根目录运行。
+| 测试入口 | 可复核的范围 |
+| --- | --- |
+| [I01](tests/test_iter01_ux_attribution.py) | 最近空气接触点定位到 `J1.pad1 ↔ J2.pad1`。预演文本只展开违例或变化项，HTML 按网络对列出规则来源 |
+| [I02](tests/test_iter02_codex.py) | `POURED.pourFill` 长度及描边宽度修正十倍尺度，`poured_mm(1) = pcb_mm(10) = 0.254 mm`。有父记录的真实覆铜 **85/85** 对齐，孤立缓存单列 |
+| [I03](tests/test_iter03_gemini.py) | 超出父 `POUR` 或板框 0.01 mm 容差时，`POURED_OUT_OF_PARENT` 拒写。隔离器引脚分组、残缺引脚和旁路短接分别回归 |
+| [I04](tests/test_iter04_codex.py) | 三态规则选择器区分匹配、不匹配、未知。未知作用域可能胜出或并列时以 `RULE_SELECTOR_UNRESOLVED` 阻断。原生零值不能豁免签核或空气要求 |
+| [I05](tests/test_iter05_gemini.py) | Top-3 候选槽方案比较最坏裕量、槽数和面积，另列铜边余量。`detoured_slot_ids` 按实际路径转折归因，排除远槽与桥接槽。重读后显示实际 `FILL` ID |
+| [I06](tests/test_iter06_codex.py) | 带孔圆焊盘（含通孔）按解析外缘精确计算空气间隙，沿面包络排除钻孔。继电器板单次规划的 Clearance 缓存使调用数 **456→12**，与无缓存参考的计划 ID、候选、路径和反事实一致 |
+| [I07](tests/test_iter07_gemini.py) | HTML 网络对导航、毫米网格、动态比例尺、离线 JSON 导出及恶意网络名转义。断言覆盖导出页面和嵌入数据，浏览器交互需另验 |
+| [I08](tests/test_iter08_codex.py) | 锁内绑定回执，替换前复核临时文件。`os.link` 独占发布回执副本，冲突或不支持硬链接时原始回执仍可回滚。此时可能为 `APPLIED / RECEIPT_COPY_FAILED / 2`，严禁重复写回 |
+
+## I09 · 密集板定向回归
+
+**本次实测为 `3 passed in 4.88s`，单次核心求解 0.097906 s，低于 3.0 s 目标。** 这是本机一次计时，不能外推到其他板型或硬件。该合成压力板只在 pytest 临时目录生成，不增加 G4 计数。
+
+在仓库根目录复现 [I09 定向测试](tests/test_iter09_gemini.py)。
+
+```powershell
+$env:PYTHONPATH = "src"
+$env:PYTHONDONTWRITEBYTECODE = "1"
+$baseTemp = Join-Path ([IO.Path]::GetTempPath()) ("creepguard-i09-" + [guid]::NewGuid().ToString("N"))
+pytest -q tests/test_iter09_gemini.py -p no:cacheprovider --basetemp $baseTemp
+```
+
+共两次定向 pytest 调用。首次通过 `PYTEST_ADDOPTS` 传入 Windows 临时路径时反斜杠被解析掉，建目录报 `WinError 5`，3 项均未进入测试体。第二次按上方命令直接传新路径，退出 `0`，无跳过。
+
+- **核心计时**仅覆盖一次 `measure_pair_both_distances`，A/B 各 54 个独立铜图元，输入全部 10 条槽。另有 C/D 两个图元用于宽槽绕行对照，全板共 110 个。目标小于 3.0 s，超时打印实值并告警。读盘、建模、CLI 启动和 HTML 生成均不在该计时内。
+- **路径判据**为 3 条双态有效宽槽、5 条双态桥接窄槽、2 条 1.05 mm 公差告警槽。A/B 空气 4.2 mm，名义沿面经 0.95 mm 桥接槽为 5.2 mm，最坏沿面改经缩至 0.85 mm 的告警槽为 4.2 mm。
+- **确定性与导出**使用两个独立进程，`PYTHONHASHSEED` 分别为 19、97。完整 `inspect` JSON 和输出文本均一致。HTML 在 C/D 上验证了宽槽双态绕行、`v == 1`、37 档和 74 份完整 `air` 与基线一致。板有确定违例，`inspect` 和 `report` 均按预期退出 `1`。
+
+## M7 历史执行记录
+
+M7 在 Windows、Python 3.11 环境按 V2 权限执行。命令从仓库根目录运行。
 
 ```powershell
 python benchmarks/synthetic/generate_synthetic.py
@@ -29,9 +65,9 @@ pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
 
 [验收测试](tests/test_m7_e2e_benchmarks.py)调用 `creepguard.cli.main`，逐步比对返回码和 JSON。写入、回执、备份和 HTML 均位于 pytest 临时目录，只在工程副本上操作。[版本和入口测试](tests/test_cli_skeleton.py)另核对模块帮助、参数错误码和两个版本声明。
 
-## REAL_OPENSOURCE · 仅解析回归
+## REAL_OPENSOURCE (.epro2, PARSER_REGRESSION) · 仅解析回归
 
-[MANIFEST.json](benchmarks/real_projects/MANIFEST.json)中的 URL、许可和隔离筛查来自任务给定记录。下表为本轮只读缓存实测。三个原包均为 `PARSER_REGRESSION`，均无严格隔离器证据，均不计入 G4。
+[MANIFEST.json](benchmarks/real_projects/MANIFEST.json)中的 URL、许可和隔离筛查来自任务给定记录。下表为 M7 只读缓存实测。三个原包均无严格隔离器证据，均不计入 G4。
 
 | 文件 | 许可 | 字节数 | SHA-256 匹配值 |
 | --- | --- | ---: | --- |
@@ -39,7 +75,9 @@ pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
 | `Loop0.epro2` | CERN-OHL-S-2.0 | 2,312,466 | `5901b18f3ba114c56fbe837918f7024895791dc4bb93ba75edfe4e4f5d864e20` |
 | `DigitalCurrentPower.epro2` | MIT | 1,656,039 | `95c84b3a6f76d2b5e8b9bc7c839406ed3d18627d1d39e1bd19c1d6fc9809112b` |
 
-下载地址指向分支。上游提交号未提供，清单以字节数和内容哈希锁定。未重新核验上游许可、板号或原理图，未运行真实工程解析回归。`sayhellotojungle/openups` 因 `LICENSE_UNVERIFIED` 排除。另三项 V2 `.epro` 须经客户端另存为原生 `.eprj3`，再核对来源、许可和隔离证据。
+I02–I03 按表中顺序核对有父记录的覆铜 25、42、18 组。无父记录的缓存分别为 0、46、14 组，按 `ORPHAN_POURED` 单独诊断，不计入 85/85。该尺度回归覆盖已观察的 `editVersion` 3.2.91 和 4.1.140。
+
+下载地址指向分支。上游提交号未提供，清单以字节数和内容哈希锁定。`sayhellotojungle/openups` 因 `LICENSE_UNVERIFIED` 排除。另三项 V2 `.epro` 仅为转存候选，须保留许可依据，经客户端另存为原生 `.eprj3`，再核对隔离拓扑及同板实机证据。
 
 ## SYNTHETIC(E1/E2) · 三套合成工程
 
@@ -53,19 +91,19 @@ pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
 
 ### 继电器板 · PC817 与 SRD-05VDC
 
-`AC_L ↔ GND` 的空气要求为 4.000 mm。合成沿面要求为 6.000 mm，原生规则原值 25 经 `rule_mm` 换算收紧到 6.350 mm。测试同时断言 `rule_mm(10) = 2.54 mm` 与 `pcb_mm(10) = 0.254 mm`。
+`TRuleContext.CREEPAGE` 的长度独立换算，**1 单位 = 10 mil = 0.254 mm**。`unit` 只控制显示，PCB 坐标每单位 1 mil = 0.0254 mm。`AC_L ↔ GND` 的空气要求为 4.000 mm。合成沿面要求为 6.000 mm，原生规则原值 25 经 `rule_mm` 换算收紧到 6.350 mm。测试同时断言 `rule_mm(10) = 2.54 mm` 与 `pcb_mm(10) = 0.254 mm`。
 
 | CLI 步骤 | 退出码 | 观测结果 |
 | --- | ---: | --- |
 | `inspect` | 1 | `CREEPAGE_FAIL`，名义与最坏沿面均失败，空气通过 |
-| `fix --dry-run` | 0 | `PLANNED`，1 个候选槽，工程内容不变 |
+| `fix --dry-run` | 0 | `PLANNED`，首选方案含 1 条槽，工程内容不变。I05 另列 Top-3 方案 |
 | `fix --apply --receipt` | 0 | `APPLIED`，计划 ID 一致，追加 1 个 `FILL`，层 12、`SOLID`、数字 `groupId=0`、`zIndex=-1`。名义宽 1.20 mm，最坏宽 1.00 mm |
 | `verify --receipt` | 0 | 12 对全部通过。关键对名义沿面 [7.111, 7.118] mm，最坏沿面 [6.910, 6.916] mm。空气前后均为 4.200 mm |
 | `verify --receipt --require-native-drc` | 2 | 实际探测缺客户端，`CLI_NOT_INSTALLED`，`status=UNMEASURED`，`geometry_status=PASS` |
 | `report --receipt --out` | 0 | `SYNTHETIC(E1/E2)`，`fixed=1`。核对全部 37 档宽度、双态数据、空气不变及 PCB 哈希 |
 | `rollback --receipt` | 0 | `RESTORED`，PCB SHA-256 回到输入值，工程文件逐字节一致 |
 
-本次写回后的 PCB SHA-256 为 `b15ab28eccdd749fcd33db812f0cf3747593a3329a2b6ffac9ed1e19285e0c54`。槽记录 ID 每次随机生成，复跑应与当次回执比对。几何区间由 CLI 的整数 µm 转为 mm，判定在舍入前完成。
+M7 该次写回后的 PCB SHA-256 为 `b15ab28eccdd749fcd33db812f0cf3747593a3329a2b6ffac9ed1e19285e0c54`。槽记录 ID 每次随机生成，复跑应与当次回执比对。几何区间由 CLI 的整数 µm 转为 mm，判定在舍入前完成。
 
 ### 反激板 · 两个独立反例
 
@@ -77,10 +115,12 @@ pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
 - 默认配置的 `inspect` 和 `fix --apply` 均退出 `1`。`AUX_SENSE` 触发 `UNKNOWN_DOMAIN`。`POE_TX ↔ BMS_RX` 的 0.95 mm 槽两态均被桥接，实际沿面路径穿过槽内，长度 4.200 mm，沿面失败、空气通过。
 - `creepguard_unconfirmed.toml` 仅为隔离签核门禁而给测试点指定合成域，设置 `spec_confirmed=false` 和 `basis="待确认"`。`fix --apply --config` 退出 `2`，`REFUSED / SPEC_UNCONFIRMED`，同时报告 `RULE_UNVERIFIED`。两个拒写场景均无文件变化。
 
-## 导师建议 06 · 同网络对、同阈值对照
+## 导师建议 06 · 同网络对、同阈值对照（历史记录）
 
 `PYTHONPATH=src pytest -q tests/test_m5_plan_write_native.py` 定向复跑 **56 项通过**。离线 Stub 按无序网络对核对爬电阈值，允许绝对差 ≤ 1e-6 mm。6.0 mm 与 1.0 mm 失配时，即使 DRC 差异为空，仍返回 `RULE_MISMATCH` 并记录 `rule_diffs`。几何通过时总结果为 `UNMEASURED / 2`，已有几何失败时保留 `FAIL / 1`。原生规则经 `rule_mm` 换算一致且其余证据齐全时，Stub 对照通过。实机仍为 **`UNMEASURED / CLI_NOT_INSTALLED`**。
 
 ## 未测边界
 
-本轮没有执行全量 pytest、独立 MCP 会话、浏览器交互、联网下载、安装流程、原版标准复核、原生格式验证、客户端 DRC 或制造文件复验。`spec_confirmed=true` 仅适用于合成用例中的测试约定。未核验标准条目仍按 `RULE_UNVERIFIED → UNMEASURED` 禁写。复现步骤见 [README](README.md)。
+I09 仅授权上述定向测试。没有执行全量 pytest、I01–I08 复跑、独立 MCP 会话、浏览器交互、联网下载、安装流程、原版标准复核、原生格式验证、客户端 DRC 或制造文件复验。`spec_confirmed=true` 在合成用例中仅适用于测试约定。未核验标准条目仍按 `RULE_UNVERIFIED → UNMEASURED` 禁写。
+
+另行复现可运行 `python benchmarks/verify_all.py` 或追加 `--json`。它只校验本地缓存、探测客户端并在临时副本演练三套合成工程。缺缓存项标为 `UNMEASURED`，脚本仍可能退出 `0`。查看各项状态，不能据汇总退出码推定实机通过。详见 [README](README.md)。

@@ -4,13 +4,26 @@
 
 CreepGuard 读取嘉立创 EDA 工程，分别检查**沿面爬电距离（Creepage）**和**空中电气间隙（Clearance）**。当空气间隙足够、沿面距离不足时，可预演开槽，在授权后写入工程副本，并用回执复验和回滚。空气路径可以跨过同面槽口，开槽无法补足过小的空气间隙。
 
-| 证据来源 | M7 结果 |
-| --- | --- |
-| [REAL_OPENSOURCE](benchmarks/real_projects/MANIFEST.json) | 3 个真实 `.epro2` 仅作解析回归，缓存大小和 SHA-256 均匹配。G4 合格真实隔离 `.eprj3` 为 **0 / 3** |
-| [SYNTHETIC(E1/E2)](benchmarks/synthetic/) | 3 套合成隔离工程。继电器板在副本上完成开槽、复验、报告和回滚，反激与 PoE/BMS 两板按预期拒写 |
-| 实机原生 DRC 对照 | **`UNMEASURED / CLI_NOT_INSTALLED`**。本机缺客户端，未取得同板实机或制造证据 |
+**评委入口**　[三分钟演示分镜](docs/DEMO_SCRIPT.md) · [离线验收脚本](benchmarks/verify_all.py) · [验收记录](ACCEPTANCE.md) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md)
 
-[验收记录](ACCEPTANCE.md)列出定向测试的 8 项通过结果及未测范围。合成板用于验证软件行为，不能据此认定实物符合安规或直接投产。
+| 证据来源 | 已有证据与边界 |
+| --- | --- |
+| [REAL_OPENSOURCE (.epro2, PARSER_REGRESSION)](benchmarks/real_projects/MANIFEST.json) | 3 份真实开源归档仅作解析回归。M7 校验缓存大小和 SHA-256，I02–I03 核对有父记录的覆铜 |
+| [SYNTHETIC(E1/E2)](benchmarks/synthetic/) | 3 套合成隔离工程。继电器板在副本上完成开槽、复验、报告和回滚，反激与 PoE/BMS 两板按预期拒写 |
+| 实机原生 DRC 与 G4 | 既有探测记录为 **`UNMEASURED / CLI_NOT_INSTALLED`**。合格真实隔离 `.eprj3` 为 **0 / 3**，尚无同板实机和制造核验证据 |
+
+测试总数详见最新 `pytest -q` 输出。合成板用于验证软件行为，不能据此认定实物符合安规或直接投产。
+
+## I01–I08 工程亮点
+
+| 要核对的问题 | 已有回归证据 |
+| --- | --- |
+| 最近的两个导体在哪里 | I01 把最近点定位到焊盘，例如 `J1.pad1 ↔ J2.pad1`。I06 对圆焊盘（含通孔焊盘）按解析外缘精确求空气间隙，带孔圆焊盘的沿面接触区扣除钻孔 |
+| 覆铜是否落在正确位置 | I02–I03 修正 `POURED.pourFill` 长度的十倍尺度差，有父记录的真实覆铜 **85/85** 对齐（25 + 42 + 18）。越出父 `POUR` 或板框容差时以 `POURED_OUT_OF_PARENT` 拒写 |
+| 规则能否安全选定 | I04 三态规则选择器区分匹配、不匹配、未知。未知作用域可能优先或并列时，以 `RULE_SELECTOR_UNRESOLVED` 拒写 |
+| 为什么选这条槽 | I05 比较 Top-3 候选方案的最坏裕量、槽数、面积和铜边余量。`detoured_slot_ids` 只归因于实际转折绕行的槽。I06 在继电器板单次规划中缓存 Clearance，求解调用 **456→12**，计划和反事实结果一致 |
+| 评委如何复核 | I07 离线 HTML 支持网络对导航、仅违例筛选、毫米网格、动态比例尺和离线 JSON 证明摘要导出 |
+| 回执副本发生冲突怎么办 | I08 用 `os.link` 独占发布回执副本，保留先创建的文件。写回和回滚在锁内核查，替换前再验临时文件 |
 
 ## 安装与环境
 
@@ -46,17 +59,18 @@ Copy-Item -Recurse -LiteralPath benchmarks/synthetic/relay_220v_control -Destina
 
 python -m creepguard.cli inspect $p --format text
 python -m creepguard.cli inspect $p --format json --out $before
-python -m creepguard.cli fix $p --dry-run
+python -m creepguard.cli fix $p --dry-run --format text
+python -m creepguard.cli report $p --slot-index 0 --out (Join-Path $demo "preview.html")
 ```
 
-`AC_L ↔ GND` 初距约 4.200 mm。空气要求 4.000 mm，沿面要求 6.350 mm，预期 `CREEPAGE_FAIL`。`fix` 默认预演，返回 `PLANNED`、`geometry_before=FAIL` 和一个候选槽。查看 `diff.slots`、`after_nominal`、`after_worst` 与移除该槽的反事实结果后，再决定是否写入。
+`AC_L ↔ GND` 初距约 4.200 mm。空气要求 4.000 mm，沿面要求 6.350 mm，预期 `CREEPAGE_FAIL`。`fix` 默认预演。文本显示 `PLANNED`、`geometry_before=FAIL` 和三个候选方案，首选方案开一条槽。省略 `--format text` 可查看 JSON 的 `diff.alternatives`、`diff.slots`、双态结果和移除该槽的反事实结果。写前打开 `preview.html` 体验 37 档模拟，报告退出 `1` 反映原板仍有违例。
 
 仅在确认本次方案和目标副本后执行下面的写回。`--receipt` 应指向新文件，`--out-dir` 保存备份与原始回执。
 
 ```powershell
 python -m creepguard.cli fix $p --apply --receipt $r --out-dir (Join-Path $demo "backup")
+if ($LASTEXITCODE -ne 0) { throw "检查写入状态和原始回执，勿重复写回" }
 python -m creepguard.cli verify $p --receipt $r
-python -m creepguard.cli verify $p --receipt $r --require-native-drc
 python -m creepguard.cli report $p --receipt $r --slot-index 0 --out $html
 ```
 
@@ -69,7 +83,7 @@ python -m creepguard.cli report $p --receipt $r --slot-index 0 --out $html
 
 ### 阅读离线 HTML
 
-用浏览器打开 `$html`，允许本地 JavaScript 即可，无需 CDN。顶部显示当前板的证据类别、违例数和最坏裕量。下方可切换不开槽基线、候选槽和最坏加工公差，分别显示沿面与空气路径。滚轮缩放，拖动平移，复选框控制图层。
+用浏览器打开 `$html`，允许本地 JavaScript 即可，无需 CDN。顶部显示当前板的证据类别、违例数和最坏裕量。从左侧选择网络对，在支持模拟的目标对上切换不开槽基线、槽宽模拟和最坏加工公差。沿面实线与空气虚线分别显示。勾选毫米网格，滚轮缩放看动态比例尺，拖动平移。“导出 JSON 证明摘要”会保存当前选择和证明数据，不能用作写回或回滚回执。
 
 滑杆从 0.60 到 2.40 mm，每档 0.05 mm，共 37 档。生成报告时已逐档计算名义宽 `w` 与最坏宽 `w − 0.20 mm`。例如本例调到 1.05 mm 时，最坏宽仅 0.85 mm，低于计槽门槛。滑杆不会写回工程。`--slot-index` 从 0 开始。无回执可省略 `--receipt`，没有可复算槽时只显示明细和原因，`rows=0`。
 
@@ -82,7 +96,7 @@ python -m creepguard.cli rollback $p --receipt $r
 Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $p "pcb/main.epcb2")
 ```
 
-成功返回 `RESTORED` 和原始 `sha256`，退出 `0`。如果源文件或备份已变化，遇到 `STALE_FILE` 应停止并保留现场。HTML 仍记录生成时的板状态。
+成功返回 `RESTORED` 和原始 `sha256`，退出 `0`。如果源文件或备份已变化，遇到 `STALE_FILE` 应停止并保留现场。HTML 仍记录生成时的板状态。若写回曾返回 `APPLIED / RECEIPT_COPY_FAILED`（退出 `2`），PCB 已改动，请使用响应中 `receipt` 指向的原始回执，勿重试写回或使用冲突路径。
 
 ## 反例和其他 CLI 用法
 
@@ -100,12 +114,12 @@ python -m creepguard.cli fix $d --dry-run --config (Join-Path $d "creepguard_unc
 ```
 
 - **反激板**的 T1 槽宽 1.05 mm，最坏 0.85 mm，`inspect` 报 `TOLERANCE_MARGIN_WARNING`。CY1 焊盘沿面双态通过，空气仅 3.000 mm。预演返回 `REFUSED / CLEARANCE_FAIL`，退出 `1`，`diff.shift_suggestions` 建议至少移开 1.000 mm。
-- **PoE/BMS 板**的 `AUX_SENSE` 未定级，`inspect` 报 `UNKNOWN_DOMAIN`。0.95 mm 槽按灰尘桥接处理，名义和最坏沿面均失败，退出 `1`。未签核变体单独声明该测试点的合成域，使 `basis="待确认"` 独立触发 `SPEC_UNCONFIRMED`，预演退出 `2`。验收测试还在副本上实际请求了 `--apply`，两板均拒写，文件保持不变。
+- **PoE/BMS 板**的 `AUX_SENSE` 未定级，`inspect` 报 `UNKNOWN_DOMAIN`。0.95 mm 槽按灰尘桥接处理，名义和最坏沿面均失败，退出 `1`。未签核变体单独声明该测试点的合成域，再以 `spec_confirmed=false` 和 `basis="待确认"` 触发 `SPEC_UNCONFIRMED`，预演退出 `2`。M7 验收测试还在副本上实际请求了 `--apply`，两板均拒写，文件保持不变。
 
 ### 输入、规则和退出码
 
 - `inspect`、`fix`、`verify`、`report` 接受工程目录或 `.eprj3` 标记文件，默认读取工程旁的 `creepguard.toml`，也可用 `--config` 指定同一配置。只读 `.epro2` 归档不接受写回。多板工程用 `inspect`、`fix` 或 `report` 的 `--board` 传唯一 UUID 或标题。例如 `python -m creepguard.cli inspect benchmarks/real_projects/cache/DSP_C2000.epro2 --board PCB1`。缺少域与配对规则时不能判过。
-- [执行蓝图](docs/EXECUTION_PLAN.md)说明了 `TRuleContext.CREEPAGE` 中的 `creepageDistance`、`ignoreLayer` 和 `unit`。规则长度 **1 单位 = 10 mil = 0.254 mm**，`unit` 仅影响显示。PCB 坐标 1 单位 = 1 mil = 0.0254 mm。`rule_mm(10) = 2.54 mm`，`pcb_mm(10) = 0.254 mm`。混用会差十倍。
+- [执行蓝图](docs/EXECUTION_PLAN.md)说明了 `TRuleContext.CREEPAGE` 中的 `creepageDistance`、`ignoreLayer` 和 `unit`。规则长度独立换算，**1 单位 = 10 mil = 0.254 mm**，`unit` 仅影响显示。PCB 坐标及父 `POUR` 轮廓每单位 1 mil = 0.0254 mm。`rule_mm(10) = 2.54 mm`，`pcb_mm(10) = 0.254 mm`。已回归版本的 `POURED` 缓存另走 `poured_mm`。
 - 继电器板的 `ruleOrder` 选择器关联原值 25，沿面下限为 `max(6.00, 25 × 0.254) = 6.35 mm`。原生零值不能豁免检查。`inspect` 中 `air`、`creep`、`worst` 的 `L/U/req` 采用整数 µm，`thresholds` 中的 `required_mm` 为 mm。判定使用舍入前的数值。
 - 合成配置的 `spec_confirmed=true` 和 `basis` 只确认对应测试条件。未按原版正文核验的标准条目按 `RULE_UNVERIFIED → UNMEASURED` 禁写。未知域、缺少铺铜缓存或公差未知等也会阻断写回。`groupId` 的官方 Schema 类型与字段说明存在冲突，本地写入策略使用数字 0，详见 `doctor`。
 - 一般按 `FAIL > UNMEASURED > PASS` 汇总。退出 `0` 表示本次操作成功，`1` 表示确定违例，`2` 表示未测或缺必需证据，`64` 表示 CLI 参数错误。预演成功只表明找到了方案，仍需复验写回后的几何。
@@ -117,10 +131,10 @@ python -m creepguard.cli fix $d --dry-run --config (Join-Path $d "creepguard_unc
 ```powershell
 python -m creepguard.cli verify $p --receipt $r --before $before
 python -m creepguard.cli verify $p --receipt $r --require-native-drc --session "<会话ID>"
-python -m creepguard.cli verify $p --receipt $r --native-compare --manifest "<同板证据.json>"
+python -m creepguard.cli verify $p --receipt $r --before $before --require-native-drc --session "<会话ID>" --native-compare --manifest "<同板证据.json>"
 ```
 
-对照清单须绑定 `board_uuid`、`before_sha256` 和 `after_sha256`，并提供 `native_rules`、`before_items`、`after_items`、`slots_retained`、`manufacturing_hashes`、`manufacturing_slots_verified` 及 `evidence_kind`。语料目录的 `MANIFEST.json` 只描述来源与缓存。原生格式定义和客户端探测都不能替代同板 DRC。缺客户端时，`--require-native-drc` 或 `--native-compare` 固定返回 `2 / CLI_NOT_INSTALLED`，JSON 保留已知几何 `FAIL`。
+对照清单须绑定 `board_uuid`、`before_sha256` 和 `after_sha256`，并提供 `native_rules`、`before_items`、`slots_retained`、`manufacturing_hashes`、`manufacturing_slots_verified` 及 `evidence_kind`。可提供 `after_items` 或按[实机对照指南](docs/NATIVE_COMPARE_GUIDE.md)采集实时后测。语料目录的 `MANIFEST.json` 只描述来源与缓存。原生格式定义和客户端探测都不能替代同板 DRC。缺客户端时，`--require-native-drc` 或 `--native-compare` 返回 `2 / CLI_NOT_INSTALLED`，JSON 保留已知几何 `FAIL`。
 
 ## MCP · 六个工具
 
@@ -155,11 +169,19 @@ try {
 
 ## 语料和复现
 
+在仓库根目录运行 [verify_all.py](benchmarks/verify_all.py) 查看 Markdown 总览，加 `--json` 可获取结构化结果。脚本校验已有缓存、探测客户端并在临时副本上运行合成用例。缓存缺失标为 `UNMEASURED`，总览仍可能退出 `0`。损坏的缓存会导致失败。脚本不运行实机 DRC。
+
 ```powershell
+python benchmarks/verify_all.py
+python benchmarks/verify_all.py --json
+$env:PYTHONPATH = (Resolve-Path src).Path
+pytest -q tests/test_iter09_gemini.py
 python benchmarks/real_projects/fetch_real.py --verify-only
 pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
 ```
 
-离线校验只读 `cache/`，成功逐项打印 `OK`、字节数和 SHA-256，缺失或不符退出 `1`。测试在缓存不全时跳过缓存校验。需要联网补齐缺失原包时，运行 `python benchmarks/real_projects/fetch_real.py`。已有文件校验失败时保留原文件。`python benchmarks/synthetic/generate_synthetic.py` 会按固定输入重新生成三套合成工程，请勿直接在样例目录中试写。
+[I09 压测](tests/test_iter09_gemini.py)在同一张合成板上测试 110 个导体图元与 10 条混排槽。单次核心计时只覆盖 A/B 的空气、名义沿面和最坏沿面求解。另用两个哈希种子的独立进程比较完整 `inspect` 输出，并核对 HTML 37 档的两态空气数据。
+
+`fetch_real.py --verify-only` 只读 `cache/`，成功逐项打印 `OK`、字节数和 SHA-256，缺失或不符退出 `1`。M7 测试在缓存不全时跳过缓存校验。需要联网补齐缺失原包时，运行 `python benchmarks/real_projects/fetch_real.py`。已有文件校验失败时保留原文件。`python benchmarks/synthetic/generate_synthetic.py` 会按固定输入重新生成三套合成工程，请勿直接在样例目录中试写。
 
 本仓库使用 [MIT 许可证](LICENSE)。真实工程遵循各自许可，第三方原包只放在 Git 已忽略的缓存中。`.epro` 转换候选与许可未核实的排除项另列于清单，均不计入 G4。

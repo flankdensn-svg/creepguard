@@ -5,18 +5,33 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 
 # CreepGuard 操作手册
 
+#嘉立创EDA AI生态热身赛
+
+[验收记录](../../ACCEPTANCE.md) · [实机对照指南](../../docs/NATIVE_COMPARE_GUIDE.md) · [三分钟演示分镜](../../docs/DEMO_SCRIPT.md) · [离线验收脚本](../../benchmarks/verify_all.py)
+
 ## 读取和预演
 
 - 先运行 `creepguard doctor --json`，记录依赖、原生客户端状态和 Schema 冲突。不要将探测成功当作实时 DRC 通过。
 - 运行 `creepguard inspect P --format json`。P 可为工程目录、.eprj3 文件或只读 .epro2。默认读取工程目录或归档旁的 creepguard.toml。需要时给 inspect、fix、verify、report 指定相同的 `--config C`。多板工程用 `--board UUID` 选择目标，复验时用对应回执定位。
 - 检查每个网络对的规则依据、名义和最坏值。严禁跳过 `UNMEASURED`。遇到未知域、规则未核验或证据缺失，保留原因并停止写回。不得自行补签 spec_confirmed 或编造 basis。
-- 运行 `creepguard fix P --dry-run`，展示候选槽、改前结果、整批双态结果、拒改码及移件建议。PLANNED 只代表预演。归档应先由用户导出成含 pcb/*.epcb2 的独立工程副本。
+- 使用 `fix --format text` 时运行 `creepguard fix P --dry-run --format text`。核对最近焊盘、Top-3 候选槽方案、最坏裕量、面积、铜边余量、绕槽 ID 和移件建议。候选不足三个时按实展示。用 `creepguard fix P --dry-run` 读取完整 JSON，检查 `planId`、`diff.alternatives`、双态及反事实结果。`PLANNED` 只代表预演。归档须先由用户导出为含 `pcb/*.epcb2` 的独立工程副本。
+
+### I01–I08 判读要点
+
+- `TRuleContext.CREEPAGE` 的 `creepageDistance` 独立换算，**1 单位 = 10 mil = 0.254 mm**，`unit` 只控制显示。PCB 坐标及父 `POUR` 轮廓每单位 1 mil = 0.0254 mm。三态规则选择器区分匹配、不匹配、未知。未知作用域可能胜出或并列时保留 `RULE_SELECTOR_UNRESOLVED`，禁止强行回退或用零值豁免。
+- 已回归版本的 `POURED.pourFill` 使用十倍尺度修正，真实缓存中有父记录的覆铜 **85/85** 对齐。孤立记录另计。越出父区或板框容差时以 `POURED_OUT_OF_PARENT` 拒写。
+- 带孔圆焊盘（含通孔）按解析外缘精确计算空气间隙，钻孔从沿面接触区扣除。继电器板规划中 Clearance 缓存减少了求解调用（**456→12**），只在铜形不变的本次规划内复用。核对 `detoured_slot_ids` 的实际绕槽归因，区分有效槽、实际绕行与窄槽桥接。
 
 ## 写回与复验
 
-只在用户明确批准具体工程副本和本次方案后运行 `creepguard fix P --apply --receipt R.json`。记录回执、备份、前后 SHA-256。若工程或配置变化，重新预演并确认。回滚也需要单独授权，使用 `creepguard rollback P --receipt R.json`。遇到 STALE_FILE 停止，保留现场，禁止强制覆盖。
+只在用户明确批准具体工程副本和本次方案后运行 `creepguard fix P --apply --receipt R.json`。回执副本须用新路径，`os.link` 独占发布。记录回执、备份、前后 SHA-256。若返回 `APPLIED / RECEIPT_COPY_FAILED` 且退出 `2`，PCB 已写入。使用响应 `receipt` 指向的原始回执，禁止重试写入或使用冲突文件。若工程或配置变化，重新预演并确认。回滚需要单独授权，使用 `creepguard rollback P --receipt R.json`。遇到 `STALE_FILE` 停止，保留现场，禁止强制覆盖。
 
-用 `creepguard verify P --receipt R.json` 复算，可用 `--before B` 指定基线工程、inspect JSON 或 DRC JSON。要求原生复验时先核对客户端活动 PCB，再加 `--require-native-drc`。同板对照用 `--native-compare --manifest M.json` 并核对板号、哈希、规则、前后 DRC 和制造证据。SUPPLIED_EVIDENCE 表示对照已有证据，ACTIVE_PCB 表示请求客户端检查活动板。用 `creepguard report P --receipt R.json --slot-index 0 --out report.html` 导出离线报告。无回执时省略回执参数。
+| 操作 | 安全调用与核对 |
+| --- | --- |
+| 几何复算 | `creepguard verify P --receipt R.json`。可用 `--before B` 指定基线工程、inspect JSON 或 DRC JSON。核对规则快照、板号、哈希与已写入的槽记录 |
+| `verify --session <id>` | `creepguard verify P --receipt R.json --require-native-drc --session <id>`。先由用户打开副本并激活目标 PCB。将占位符替换为匹配路径的实际会话 ID。单传 `--session` 不触发实时 DRC。核对 `ACTIVE_PCB`、会话、完整路径、UUID 与同步状态，禁止自动切板 |
+| `verify --native-compare` | `creepguard verify P --receipt R.json --before before.json --native-compare --manifest M.json`。清单须绑定同板、前后哈希、逐对原生规则、前后 DRC 明细、重开保槽与制造核验。两份明细齐全时 `SUPPLIED_EVIDENCE` 只比较已有证据。实时后测须核对会话并追加 `--require-native-drc --session <id>`。按指南核对 `rule_diffs` 和 `diff.drc` 多重集差，禁止把探测或空差异当实测通过 |
+| 离线报告 | `creepguard report P --receipt R.json --slot-index 0 --out report.html`，用工程外新路径。写前预览省略回执。核对网络对导航、毫米网格、动态比例尺与 37 档滑杆。离线 JSON 导出只保存证明摘要，不能代替回执。报告退出码反映当前板几何 |
 
 ## MCP
 
@@ -28,13 +43,21 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 | cg_inspect | 传 p 和可选 c，读取 findings |
 | cg_plan_fix | 传 p 和可选 c，核对 diff、status、refusal_codes 和一次性 planId |
 | cg_apply_fix | 仅由用户确认写入的客户端提交 p、planId、confirm_write，保存 receiptId |
-| cg_verify | 传 p 和可选 b、native、require_native_drc，核对默认配置与预演一致 |
+| cg_verify | 传 p 和可选 b、native、require_native_drc、session，核对默认配置与预演一致。实时请求需激活同板并传实际 session |
 | cg_rollback | 仅由用户确认回滚的客户端提交原 p、receiptId、confirm_write |
 
 **严禁代用户传 `confirm_write: true`。** 计划和回执标识仅在当前服务会话有效。计划过期或被消费后须重新预演。不可改用 CLI 绕过确认。
 
-## 结果边界
+## 离线复现与结果边界
+
+获准运行基准时，在仓库根目录执行 `python benchmarks/verify_all.py`，需要机器可读结果时追加 `--json`。脚本只读校验现有缓存，运行 doctor 探测，并在临时副本上演练合成写回、复验、报告、回滚或拒写。不得替换成用户工程。缓存缺失会标为 `UNMEASURED`，脚本仍可能退出 `0`。逐项报告，禁止据此推断全量测试或实机通过。测试总数详见最新 `pytest -q` 输出。
+
+| 证据类型 | 可报告范围 |
+| --- | --- |
+| REAL_OPENSOURCE (.epro2, PARSER_REGRESSION) | 3 份真实开源归档，限缓存与解析回归 |
+| SYNTHETIC(E1/E2) | 3 套合成隔离工程的几何与事务行为，I09 压力板也属合成测试 |
+| 原生 DRC 与 G4 | 原生对照仍为 `UNMEASURED`，既有缺客户端记录为 `CLI_NOT_INSTALLED`。合格真实隔离 `.eprj3` 为 **0 / 3**。转存候选不计入 |
 
 - 退出码 0 表示本次目标成功，1 表示确定违例，2 表示未测，64 表示 CLI 参数错误。强制原生校验缺客户端时保留 CLI_NOT_INSTALLED、退出码 2 和已知几何 FAIL。严禁伪造实时 DRC 通过。
-- 分别报告 Creepage 沿面爬电距离和 Clearance 空中电气间隙。开槽可延长前者，同面导体的空气直线距离保持不变。嘉立创原生规则格式含 CREEPAGE，禁止将原生能力描述为仅能测直线。
-- 区分真实开源工程、合成 E1/E2 和来源未核验的本地工程。模拟、几何通过和客户端探测均不能替代同板实测。
+- 分别报告 Creepage 沿面爬电距离和 Clearance 空中电气间隙。开槽可延长前者，同面导体的空气距离保持不变。原生规则格式含 `CREEPAGE`，客户端行为须以同板实测为据。
+- 来源未核验的本地工程单列为 `LOCAL_GEOMETRY`。未核验标准条目按 `RULE_UNVERIFIED → UNMEASURED` 禁写。
