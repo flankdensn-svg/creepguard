@@ -199,7 +199,7 @@ def _measure(board, targets, doc, fab, codes):
             codes.extend(d.code for d in r.diagnostics)
         if not req.write_allowed:
             codes.append("RULE_UNVERIFIED")
-        detours = {}
+        detours, bridges = {}, {}
         if board.outline is not None and req.x_groove.state == "RESOLVED":
             air, n, w = measure_pair_both_distances(
                 a, b, board.outline, cuts, req.x_groove.required_mm,
@@ -207,15 +207,18 @@ def _measure(board, targets, doc, fab, codes):
                 required_creepage_mm=req.creepage.required_mm, **labels)
             nom = _metric(n, req.creepage, n.path_points_mm)
             worst = _metric(w, req.creepage, w.path_points_mm)
-            detours = {"creep": n.detoured_slot_ids, "worst": w.detoured_slot_ids}
-            for m in (n, w):
+            for key, m in (("creep", n), ("worst", w)):
+                detours[key] = m.detoured_slot_ids
+                # Only mark narrow slots actually traversed by this witness.
+                bridges[key] = [sid for sid in m.crossed_slot_ids if sid in m.bridged_slot_ids]
                 codes.extend(d.code for d in m.diagnostics)
         else:
             air = compute_clearance(a, b, req.clearance.required_mm, **labels)
             nom = worst = dict(pair=[t.net_a, t.net_b], L=None, U=None, pathU=[],
                                req=None, state="UNMEASURED")
         air = _attribute_clearance(air, board.copper)
-        details.append(dict(source_a=air.source_a, source_b=air.source_b, detours=detours))
+        details.append(dict(source_a=air.source_a, source_b=air.source_b, detours=detours,
+                            bridges=bridges))
         gap = _metric(air, req.clearance, [air.point_a, air.point_b])
         if gap["state"] == "FAIL":
             codes.append("CLEARANCE_FAIL")
@@ -496,35 +499,29 @@ def _verify(project, config, before, *, require_native_drc, native_compare, mani
                   comparison=comparison, board_uuid=a.board.board_uuid), a
 
 
-def _slider(a, plan, proof, index):
+def _slider(a, plan, proof, index, existing):
     from .plan import Slot
-    from .report import build_slider_payload
+    from .report import _slot_outline, build_slider_payload
 
     board = a.board
     slots = plan.slots if plan else ()
-    removed = set()
+    removed = []
     if proof:
-        removed = {r["outer"]["id"] for r in proof.added_records}
+        removed = [r["outer"]["id"] for r in proof.added_records]
         slots = tuple(Slot.from_fill_path(r["inner"]["path"]) for r in proof.added_records)
         if not all(slots):
             raise OperationError("INVALID_RECEIPT")
     elif not slots:
         # Reopen existing M5 cuts even when the caller no longer has a receipt.
-        found = []
-        for hole in board.holes:
-            if hole.source_type == "FILL" and not hole.component_ref:
-                row = a.doc.records[hole.source_id]
-                slot = Slot.from_fill_path(row.data["path"])
-                if slot:
-                    removed.add(hole.source_id)
-                    found.append(slot)
-        slots = tuple(found)
+        removed = list(existing)
+        slots = tuple(existing.values())
     if index >= len(slots) and (index or slots):
         raise OperationError("INVALID_SLOT_INDEX")
-    if not slots or a.blocks or not all(t.thresholds.write_allowed for t in a.targets):
-        return None
+    if not slots or not a.targets or a.blocks or not all(t.thresholds.write_allowed for t in a.targets):
+        return None, None
+    slot_id = removed[index] if removed else None
     if removed:
-        board = _without(board, removed)
+        board = _without(board, set(removed))
     # Choose a channel that actually depends on this slot in a multi-slot batch.
     checks = ()
     if plan and plan.slots:
@@ -533,14 +530,23 @@ def _slider(a, plan, proof, index):
         comparisons = proof.geometry.get("counterfactuals", [])
         if index < len(comparisons):
             checks = comparisons[index]["without_worst"]
-    target = a.targets[0]
+    target_index = 0
+    if slot_id and not checks:
+        target_index = next((i for i, f in enumerate(a.display_findings)
+                             if any(slot_id in ids for key in ("detours", "bridges")
+                                    for ids in f[key].values())), 0)
     for i, check in enumerate(checks):
         m = check["creepage"] if isinstance(check, dict) else asdict(check.creepage)
         if m["state"] != "PASS":
-            target = a.targets[i]
+            target_index = i
             break
-    return build_slider_payload(board, target, slots[index], board_sha256=a.sha,
-                                document=a.doc, fab=a.fab, other_slots=slots[:index]+slots[index+1:])
+    others = slots[:index] + slots[index+1:]
+    payload = build_slider_payload(board, a.targets[target_index], slots[index], board_sha256=a.sha,
+                                   document=a.doc, fab=a.fab, other_slots=others)
+    # Reopened cuts already appear in the board layer. Only draw additional
+    # planned cuts in simulations, including the selected-slot omission.
+    fixed = [] if removed else [_slot_outline(s) for s in others]
+    return payload, {"finding": target_index, "slot_id": slot_id, "fixed_outlines": fixed}
 
 
 def _output_path(path, project, config=None, receipt=None):
@@ -580,7 +586,7 @@ def _evidence_kind(a):
 
 def _report(args):
     from .receipt import read_receipt
-    from .report import render_html_report
+    from .report import _board_layers, _board_slots, _render_page
 
     start = perf_counter()
     out = _output_path(args.out, args.project, args.config, args.receipt)
@@ -590,13 +596,16 @@ def _report(args):
     if proof:
         _check_receipt(a, proof)
     plan = None if proof else a.plan()
-    payload = _slider(a, plan, proof, args.slot_index)
+    existing = _board_slots(a.board, a.fab, a.doc)
+    payload, simulation = _slider(a, plan, proof, args.slot_index, existing)
     refused = bool(a.blocks or (plan and plan.status == "REFUSED"))
     codes = list(dict.fromkeys([*a.codes, *(plan.refusal_codes if plan else ())]))
     native_code = "NOT_RUN" if native.find_lceda_pro() else native.CLI_NOT_INSTALLED
-    html = render_html_report(
+    html = _render_page(
         payload, title=a.board.title, status=a.geometry, evidence_kind=_evidence_kind(a),
         native_code=native_code, findings=a.display_findings, codes=codes,
+        simulation=simulation, layers=_board_layers(a.board, a.targets, existing, a.fab),
+        shift_suggestions=[asdict(s) for s in plan.shift_suggestions] if plan else [],
         fixed=len(proof.added_records) if proof else 0, refused=int(refused),
         elapsed_ms=round((perf_counter()-start)*1000), board_sha256=a.sha)
     _save(out, html)

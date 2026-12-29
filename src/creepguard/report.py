@@ -8,6 +8,8 @@ import math
 import secrets
 from dataclasses import replace
 
+from shapely.geometry import LineString
+
 from .air import _net_copper
 from .creep import SlotInput, measure_pair_both_distances
 from .fab import FabProfile, evaluate_slot_effectiveness
@@ -35,6 +37,32 @@ def _rings(shape):
     if shape.geom_type == "Polygon":
         return [_points(r.coords) for r in (shape.exterior, *shape.interiors)]
     return [ring for part in getattr(shape, "geoms", ()) for ring in _rings(part)]
+
+
+def _board_slots(board, fab, document):
+    # Only matching round-ended FILLs have a known axis and cutter diameter.
+    # The solver's inscribed disks for other holes are not physical slot widths.
+    return {cut.slot_id: Slot(*cut.geom.coords, cut.nominal_width_mm)
+            for cut in _existing_cuts(board, fab, document) if isinstance(cut.geom, LineString)}
+
+
+def _slot_outline(slot):
+    return _points(slot.axis.buffer(slot.width_mm / 2).exterior.coords)
+
+
+def _board_layers(board, targets, existing, fab):
+    """Keep shared drawing geometry out of the versioned slider and inspection data."""
+    copper = {}
+    for t in targets:
+        layer = copper.setdefault(t.layer_id, {})
+        for net in (t.net_a, t.net_b):
+            if net not in layer:
+                layer[net] = _rings(_net_copper(board.copper, net, t.layer_id).geom)
+    slots = [dict(id=sid, width=_um(s.width_mm),
+                  minimum=_um(max(0, s.width_mm - fab.slot_width_tol_mm)),
+                  outline=_slot_outline(s))
+             for sid, s in existing.items()]
+    return dict(copper=copper, slots=slots)
 
 
 def _metric(m, req, path):
@@ -118,18 +146,31 @@ def render_html_report(payload: dict | None, *, title: str = "PCB", status: str 
         base = payload["base"]
         findings = [dict(creep=base["creep"], worst=base["creep"], air=base["air"],
                          layer=payload["rule"]["layer"])]
-    states = [f[k]["state"] for f in findings for k in ("air", "creep", "worst")]
+    return _render_page(payload, title=title, status=status, evidence_kind=evidence_kind,
+                        native_code=native_code, findings=findings, codes=codes, fixed=fixed,
+                        refused=refused, elapsed_ms=elapsed_ms, board_sha256=board_sha256)
+
+
+def _render_page(payload, *, title, status, evidence_kind, native_code, findings, codes,
+                 fixed, refused, elapsed_ms, board_sha256, **extra):
+    # Stable finding indices distinguish multiple rules for the same pair and face.
+    rows = []
+    for f in findings:
+        metrics = (f["air"], f["creep"], f["worst"])
+        states = {m["state"] for m in metrics}
+        state = "FAIL" if "FAIL" in states else "PASS" if states == {"PASS"} else "UNMEASURED"
+        margin = min((m["L"] - m["req"] for m in metrics
+                      if None not in (m["L"], m["U"], m["req"])), default=None)
+        rows.append(dict(f, state=state, margin=margin))
+    states = [f["state"] for f in rows]
     if status is None:
         status = ("FAIL" if "FAIL" in states else "PASS" if states and set(states) == {"PASS"}
                   else "UNMEASURED")
-    margins = [m["L"] - m["req"] for f in findings for m in (f["air"], f["creep"], f["worst"])
-               if m["L"] is not None and m["U"] is not None and m["req"] is not None]
     meta = dict(title=title, status=status, evidence=evidence_kind, native=native_code,
-                findings=findings, codes=codes, fixed=fixed, refused=refused, elapsed=elapsed_ms,
-                violations=sum(any(f[k]["state"] == "FAIL" for k in ("air", "creep", "worst"))
-                               for f in findings) if findings else None,
-                margin=min(margins, default=None),
-                hash=board_sha256 or (payload or {}).get("hash", ""))
+                findings=rows, codes=codes, fixed=fixed, refused=refused, elapsed=elapsed_ms,
+                violations=states.count("FAIL") if rows else None,
+                margin=min((f["margin"] for f in rows if f["margin"] is not None), default=None),
+                hash=board_sha256 or (payload or {}).get("hash", ""), **extra)
     # Substitute trusted template fields before inserting either data block.
     nonce = secrets.token_hex(16)
     first, last = _PAGE.replace("@NONCE@", nonce).split("@DATA@")
@@ -144,36 +185,55 @@ _PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CreepGuard · PCB 隔离距离</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f0f3f5;color:#172b39;font:15px/1.55 system-ui,sans-serif;
-font-variant-numeric:tabular-nums}main,header>div{max-width:1220px;margin:auto;padding:24px 4%}
+*{box-sizing:border-box}body{margin:0;background:#eff3f5;color:#172b39;font:15px/1.55 system-ui,sans-serif;
+font-variant-numeric:tabular-nums}main,header>div{max-width:1280px;margin:auto;padding:20px 4%}
 header{background:#102631;color:white;border-bottom:4px solid #24c6ad}
-.row,.bar,.layers{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.row{justify-content:space-between}
-.brand{letter-spacing:.12em;font-weight:800;color:#82e3d5}h1,h2,p{margin:0}h1{font-size:24px;overflow-wrap:anywhere}
-h2{font-size:19px}#status{font:800 clamp(27px,4vw,45px)/1.3 monospace;padding:2px 16px;border-radius:8px}
-.pass{color:#00785c}.fail{color:#bf303b}.warn{color:#996008}#status.pass{background:#b1f5df}
-#status.fail{background:#ffc4c1}#status.warn{background:#ffe3ac}#evidence,#native{font:600 13px monospace;
-padding:6px 9px;border:1px solid #6f8d97;border-radius:5px;overflow-wrap:anywhere}#native{color:#ffdb95}
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:17px}
-.stats div{background:#203b47;border-radius:6px;padding:10px 14px;color:#b8cdd6}
-.stats b{display:block;color:white;font-size:21px}section{background:white;border:1px solid #d8e1e6;
-border-radius:12px;padding:20px;margin-bottom:18px}#lab{display:grid;grid-template-columns:1fr 310px;
-gap:18px;margin-top:15px}#lab[hidden],[hidden]{display:none}button,label,input{cursor:pointer;font:inherit}
-button{background:white;color:#183746;border:1px solid #c4d1d6;border-radius:6px;padding:6px 12px}
+.row,.bar,.layers{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row{justify-content:space-between}
+.brand{letter-spacing:.12em;font-weight:800;color:#82e3d5;font-size:13px}h1,h2,p{margin:0}h1{font-size:24px;overflow-wrap:anywhere}
+h2{font-size:18px}#status{font:800 clamp(27px,4vw,40px)/1.3 monospace;padding:2px 16px;border-radius:8px}
+.pass{color:#00694f}.fail{color:#ae2436}.warn{color:#885200}#status.pass,.badge.pass{background:#c5f5e4}
+#status.fail,.badge.fail{background:#ffd3d3}#status.warn,.badge.warn{background:#ffe3ac}
+#badges{margin-top:12px;gap:7px}.badge{font:700 13px/1.4 monospace;padding:4px 8px;border-radius:5px;
+overflow-wrap:anywhere}#evidence{background:#b0f2ea;color:#064d50}#native{background:#ffe3ac;color:#744400}
+summary{cursor:pointer;font-size:13px}#export{background:#82e3d5;color:#103e42;border:none;font-weight:700}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:14px}
+.stats div{background:#203b47;border-radius:6px;padding:8px 14px;color:#b8cdd6;font-size:13px}
+.stats b{display:block;color:white;font-size:20px}section{background:white;border:1px solid #d8e1e6;
+border-radius:12px;padding:18px;margin-bottom:18px}#lab{display:grid;grid-template-columns:minmax(250px,27%) minmax(0,1fr);
+gap:20px}[hidden]{display:none!important}button,label,input{cursor:pointer;font:inherit}
+button{background:white;color:#183746;border:1px solid #c4d1d6;border-radius:6px;padding:6px 10px}
 button[aria-pressed=true]{background:#123f4b;color:white;border-color:#123f4b}
-button:hover{border-color:#008771}input{accent-color:#008475}.layers,.hint,small{color:#506a78;font-size:13px}
-#view{display:block;width:100%;height:350px;touch-action:none;cursor:grab;background-color:#f5f8fa;
-background-image:radial-gradient(#ced9df 1px,transparent 1px);background-size:18px 18px;border-radius:8px;margin:9px 0}
+button:hover{border-color:#008771}button:disabled{cursor:default;opacity:.55}
+:focus-visible{outline:3px solid #149a97;outline-offset:2px}input{accent-color:#008475}
+.layers,.hint,small{color:#506a78;font-size:13px}
+nav{min-width:0}#filter,#modes,#simulate{font-size:13px;gap:5px}#filter{margin:10px 0}
+#pairList{display:grid;gap:6px;max-height:560px;overflow:auto;padding:4px}
+.choice{text-align:left;min-width:0;overflow-wrap:anywhere;padding:9px 10px;border-color:#dae3e7}
+.choice .row{gap:4px}.choice .badge{font-size:12px;padding:2px 6px}
+.choice[aria-pressed=true]{background:#e3f6f3;color:#073f43;border-color:#007971;box-shadow:inset 3px 0 #007971}
+.choice small{display:block;margin-top:3px}.choice strong{font-size:14px}
+#pair{font-size:19px}#sources{font-size:14px;color:#195795}#modes{margin:10px 0}
+#plot{position:relative;margin:9px 0}#view{display:block;width:100%;height:clamp(270px,36vh,400px);
+touch-action:none;cursor:grab;background:#f3f7fa;border:1px solid #dce6eb;border-radius:8px}
 #view:active{cursor:grabbing}svg path,svg polyline{vector-effect:non-scaling-stroke;stroke-linejoin:round}
-#nom{stroke:#5b6478;stroke-width:2;fill:#dbe2eb99}#min{stroke:#b07211;stroke-width:2;stroke-dasharray:5 4;fill:#fff9ed}
-#creep,#air{fill:none;stroke-width:4;stroke-linecap:round}#air{stroke:#176bce;stroke-width:2.5;stroke-dasharray:8 7}
-#width{width:100%;margin:12px 0 0}output{font:bold 23px monospace}#alert{background:#fff3d9;padding:12px;
-border-radius:6px;margin:14px 0;overflow-wrap:anywhere}#alert.ok{background:#e2f5f2}
-#ticks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:6px 0 12px}
-#ticks button{font-size:13px;padding:6px 2px}#ticks button:first-child{grid-column:1/-1}
-#rule,#tickHint{margin-top:12px}#proof{margin-top:14px;border-top:1px solid #dae2e7;padding-top:10px}
+#grid{fill:none;stroke:#d2dfe6;stroke-width:1}#scale{position:absolute;bottom:10px;left:10px;
+background:#fffffff2;padding:4px 10px 7px;border-radius:5px;text-align:center;pointer-events:none;font:600 12px monospace}
+#scaleBar{border:solid #163745;border-width:0 2px 2px;height:6px;margin:auto}
+#nom,#existing{stroke:#5b6478;stroke-width:2;fill:#dbe2eb99}#min{stroke:#b07211;stroke-width:2;stroke-dasharray:5 4;fill:#fff9ed}
+#bridged{fill:#ffdb8e80;stroke:#ad6700;stroke-width:2;stroke-dasharray:4 3}
+#creep,#air{fill:none;stroke-width:5;stroke-linecap:round}#air{stroke:#176bce;stroke-width:2.5;stroke-dasharray:8 7}
+.layers{gap:7px 12px}.layers label{display:flex;align-items:center;gap:3px}.layers button{margin-left:auto}
+#widthBox{background:#eff6f7;padding:8px 12px;border-radius:6px;font-size:14px}
+#width{flex:1;min-width:110px}output{font:bold 18px monospace}
+#alert,#advice{background:#fff3d9;padding:10px 12px;border-radius:6px;margin:10px 0;overflow-wrap:anywhere}
+#advice{margin:0 0 16px;border-left:4px solid #bf303b}#alert.ok{background:#e2f5f2}
+#ticks{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;margin:6px 0}
+#ticks button{font-size:13px;padding:5px 2px}#tickHint{margin-top:12px}
+#proof{margin-top:12px;border-top:1px solid #dae2e7;padding-top:10px}
+#slotNote{color:#885200;font-size:14px;overflow-wrap:anywhere}#empty{margin-top:8px}
 .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:8px;margin-top:8px}
 .metric{background:#f5f8fa;border-radius:6px;padding:10px}.metric p{font:600 15px/1.8 monospace}
-.metric small{display:block}#sources{color:#176bce}
+.metric small{display:block}
 #pair,#sources,#codes,#hash,#basis,td{overflow-wrap:anywhere}#codes{margin-top:8px;color:#8b4b00}
 table{width:100%;border-collapse:collapse;margin:10px 0;text-align:left;font-size:14px}
 td,th{padding:9px;border-bottom:1px solid #e3e9ed;min-width:130px}th{color:#506a78}
@@ -181,13 +241,15 @@ td,th{padding:9px;border-bottom:1px solid #e3e9ed;min-width:130px}th{color:#506a
 #trace th{white-space:nowrap}#trace td[rowspan]{min-width:105px;background:#f5f8fa}
 #trace td.ref{min-width:180px}#trace td.kind{white-space:nowrap}
 #trace tr.group{border-top:2px solid #b7ccd4}#trace small{display:block;margin-top:4px}
-@media(max-width:850px){#lab{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}
+@media(max-width:850px){#lab{grid-template-columns:minmax(0,1fr)}.stats{grid-template-columns:repeat(2,1fr)}
+#pairList{max-height:210px}#ticks{grid-template-columns:repeat(2,minmax(0,1fr))}#ticks button:first-child{grid-column:1/-1}
 #view{height:270px}section{padding:14px}.bar{gap:6px}}
 </style></head><body>
 <header><div>
 <div class="row"><div><div class="brand">CREEPGUARD / 当前板 · 几何评估</div><h1 id="title"></h1></div>
-<strong id="status"></strong></div>
-<div class="bar"><span id="evidence"></span><span id="native"></span>
+<div class="bar"><strong id="status"></strong><button id="export">导出 JSON 证明摘要</button></div></div>
+<div id="badges" class="bar"><span class="badge" id="evidence"></span><span class="badge" id="native"></span>
+<div id="warnings" class="bar"></div>
 <details><summary>证据等级说明</summary>
 REAL_OPENSOURCE 已核验来源 · SYNTHETIC(E1/E2) 合成 · LOCAL_GEOMETRY 本地来源未核验</details></div>
 <div class="stats"><div>违例数 · 网络对<b id="violations"></b></div>
@@ -195,41 +257,56 @@ REAL_OPENSOURCE 已核验来源 · SYNTHETIC(E1/E2) 合成 · LOCAL_GEOMETRY 本
 <div>拒改数<b id="refused"></b></div><div>耗时 · ms<b id="elapsed"></b></div></div>
 </div></header>
 <main><noscript>请启用本地 JavaScript 查看报告。</noscript>
-<section><div class="row"><h2>槽宽与公差</h2><strong id="pair"></strong></div>
-<p>开槽可延长 Creepage 沿面爬电路径。Clearance 空中电气间隙仍沿直线跨槽，两项独立判定。</p>
-<p id="empty" hidden>没有可复算的候选槽或回执槽。请检查下方规则与拒改原因。</p>
-<div id="lab"><div style="min-width:0"><div class="bar" id="modes">
-<button data-mode="base">不开槽基线</button><button data-mode="nom">候选最优槽</button>
-<button data-mode="min" id="worstMode">最坏加工公差 w−0.20</button></div>
-<svg xmlns="http://www.w3.org/2000/svg" id="view" role="img" aria-label="导体、槽与两条测量路径">
-<g id="scene"><g id="copper"><path id="left" fill="#d19450" fill-rule="evenodd"/>
-<path id="right" fill="#64a7ab" fill-rule="evenodd"/></g>
-<g id="cuts"><path id="nom"/><path id="min"/></g><polyline id="creep"/><polyline id="air"/></g></svg>
-<div class="layers"><label><input type="checkbox" checked data-id="copper">铜面</label>
-<label><input type="checkbox" checked data-id="cuts">槽轮廓 · 实线名义 / 虚线最坏</label>
-<label><input type="checkbox" checked data-id="creep">沿面</label>
-<label style="color:#176bce"><input type="checkbox" checked data-id="air">空气</label>
-<button id="reset">复位视图</button></div><small>滚轮缩放，拖动平移。模拟仅改变所选槽，其他槽保留。顶部为当前板结果。</small>
-<div id="proof"><div class="row"><h2>路径证明</h2><strong id="sources"></strong></div>
-<div class="metrics">
-<div class="metric">Creepage · 沿面 <b id="surfaceState"></b><p id="surfaceRange"></p>
-<small id="surfaceUm"></small><small id="both"></small></div>
-<div class="metric">Clearance · 空气 <b id="gapState"></b><p id="gapRange"></p><small id="gapUm"></small></div>
-</div><small>距离区间 [L, U] / 要求值</small></div></div>
-<div><div class="row"><label for="width">名义槽宽</label><output id="value" for="width"></output></div>
+<section>
+<div id="advice" hidden></div>
+<div id="lab">
+<nav aria-label="受检网络对与违例导航"><h2>受检网络对</h2>
+<div class="bar" id="filter"><button id="all">全部</button><button id="fails">仅违例</button></div>
+<div id="pairList"></div></nav>
+<div id="detail">
+<div class="row"><h2 id="pair"></h2><strong id="sources"></strong></div>
+<div class="bar" id="modes">
+<button data-mode="creep">当前板 · 名义</button><button data-mode="worst">当前板 · 最坏</button>
+<div class="bar" id="simulate"><button data-mode="base">不开槽基线</button>
+<button data-mode="nom" id="nomMode">候选槽模拟</button>
+<button data-mode="min" id="worstMode">最坏加工公差 w−0.20</button></div></div>
+<div class="bar" id="widthBox"><label for="width">模拟名义槽宽</label><output id="value" for="width"></output>
 <input type="range" id="width" min="600" max="2400" step="50" value="1200" list="marks" aria-describedby="tickHint">
 <datalist id="marks"><option value="950"></option><option value="1000"></option>
 <option value="1200"></option><option value="1500"></option><option value="1700"></option></datalist>
-<div class="row hint"><span>0.60 mm</span><span>37 档 · 0.05 mm</span><span>2.40 mm</span></div>
-<p class="hint" id="tickHint">默认工艺参考刻度 · 点击跳到对应槽宽</p>
+<button id="original">恢复候选宽度</button></div>
+<div id="plot">
+<svg id="view" role="img" aria-label="当前网络对的铜面、槽和沿面与空气路径">
+<path id="grid" style="display:none"/>
+<g id="scene"><g id="copper"><path id="left" fill="#d19450" fill-rule="evenodd"/>
+<path id="right" fill="#64a7ab" fill-rule="evenodd"/></g>
+<g id="cuts"><path id="existing"/><path id="bridged"/><path id="nom"/><path id="min"/></g>
+<polyline id="creep"/><polyline id="air"/></g></svg>
+<div id="scale" aria-label="毫米比例尺"><span id="scaleLabel"></span><div id="scaleBar"></div></div></div>
+<div class="layers"><label><input type="checkbox" checked data-id="copper">铜面</label>
+<label><input type="checkbox" checked data-id="cuts">槽轮廓</label>
+<label><input type="checkbox" checked data-id="creep">沿面 · 实线</label>
+<label style="color:#176bce"><input type="checkbox" checked data-id="air">空气 · 虚线</label>
+<label><input type="checkbox" data-id="grid">毫米网格 <span id="gridStep"></span></label>
+<button id="reset">复位视图</button></div>
+<small>滚轮缩放，拖动平移。开槽可延长沿面路径，空气间隙仍沿直线跨槽，两项独立判定。</small>
+<div id="proof" aria-live="polite"><div class="row"><h2>路径证明</h2><strong id="reading"></strong></div>
+<p id="slotNote"></p><div class="metrics">
+<div class="metric">Creepage · 沿面 <b id="surfaceState"></b><p id="surfaceRange"></p>
+<small id="surfaceUm"></small><small id="both"></small></div>
+<div class="metric">Clearance · 空气 <b id="gapState"></b><p id="gapRange"></p><small id="gapUm"></small></div>
+</div><small>距离区间 [L, U] / 要求值。顶部和导航始终显示当前板结果。</small></div>
+<div id="presets"><p id="alert" role="status"></p>
+<p class="hint" id="tickHint">槽宽与公差 · 0.60 至 2.40 mm · 37 档 · 步长 0.05 mm。点击参考刻度模拟，其他槽保留。</p>
 <div id="ticks">
 <button data-width="950">0.95 mm 不可制造</button>
 <button data-width="1000">1.00 mm PD2下限</button><button data-width="1200">1.20 mm PD2+±0.2</button>
 <button data-width="1500">1.50 mm PD3下限</button><button data-width="1700">1.70 mm PD3+±0.2</button>
 </div>
-<button id="original">恢复候选宽度</button>
-<p class="hint" id="rule"></p><p id="alert" role="status"></p>
-<small id="basis"></small></div></div></section>
+<p class="hint" id="rule"></p><small id="basis"></small></div>
+</div></div>
+<p id="empty" class="hint" hidden>本报告未启用槽宽模拟。下方列出当前板的测量结果和诊断代码。</p>
+</section>
 <section><h2>当前板测量明细</h2><p class="hint">距离区间 [L, U] 与要求值，单位 mm。裕量取各项下界减要求值的最小值。</p>
 <div style="overflow:auto"><table><thead><tr><th>网络对 / 层</th><th>沿面 · 名义</th><th>沿面 · 最坏</th>
 <th>空气间隙</th></tr></thead><tbody id="list"></tbody></table></div>
@@ -249,17 +326,32 @@ const mm=(u,d=3)=>Number.isFinite(u)?(u/1000).toFixed(d):'—';
 const tone=s=>s==='PASS'?'pass':s==='FAIL'?'fail':'warn';
 const range=m=>'['+mm(m.L)+', '+mm(m.U)+'] / '+mm(m.req);
 const sources=f=>f?.source_a && f.source_b ? f.source_a+' ↔ '+f.source_b : '—';
+const pairName=f=>f.air.pair.join(' ↔ ')+' / L'+f.layer;
+function element(tag,text,style=''){
+  const node=document.createElement(tag);
+  node.textContent=text;node.className=style;
+  return node;
+}
 function cell(tr,text,style='',span=1){
-  const td=document.createElement('td');
-  td.textContent=text??'—';td.className=style;td.rowSpan=span;tr.append(td);
+  const td=element('td',text??'—',style);
+  td.rowSpan=span;tr.append(td);
   return td;
 }
 for(const id of ['title','status','evidence','violations','fixed','refused','elapsed'])put(id,meta[id]);
 el('status').className=tone(meta.status);
 put('native','原生 DRC · UNMEASURED / '+meta.native);
 put('margin',mm(meta.margin));put('codes',meta.codes.join(' · '));put('hash','SHA-256  '+meta.hash);
+for(const code of ['UNKNOWN_DOMAIN','TOLERANCE_MARGIN_WARNING','CLEARANCE_FAIL']){
+  if(meta.codes.includes(code))el('warnings').append(element('span',code,'badge '+(code==='CLEARANCE_FAIL'?'fail':'warn')));
+}
+for(const s of meta.shift_suggestions??[]){
+  const direction=s.direction?'沿 ('+s.direction.map(v=>v.toFixed(3)).join(', ')+') ':'方向待定，';
+  el('advice').hidden=false;
+  el('advice').append(element('p','CLEARANCE_FAIL · 拒绝开新槽。移件建议 · '+s.net_a+' ↔ '+s.net_b+
+    '，将 '+s.net_b+' '+direction+'至少移动 '+s.min_shift_mm.toFixed(3)+' mm，再复验空气间隙。'));
+}
 for(const f of meta.findings){
-  const tr=document.createElement('tr'), pair=f.air.pair.join(' ↔ ')+' / L'+f.layer;
+  const tr=document.createElement('tr'), pair=pairName(f);
   cell(tr,pair);
   for(const m of [f.creep,f.worst,f.air])cell(tr,m.state+' '+range(m),tone(m.state));
   el('list').append(tr);
@@ -280,69 +372,196 @@ for(const f of meta.findings){
     el('rules').append(row);
   }
 }
-el('lab').hidden=!data;el('empty').hidden=!!data;
-if(data){
-  const {slot,rule,rows,base}=data, slider=el('width'), svg=el('view');
-  const num=n=>{if(!Number.isFinite(n))throw Error('invalid geometry');return n};
-  const pt=([x,y])=>num(x)+','+num(-num(y));
-  const path=points=>points.length?'M'+points.map(pt).join('L')+'Z':'';
-  slot.copper.forEach((rings,i)=>el(i?'right':'left').setAttribute('d',rings.map(path).join('')));
-  let mode='nom', drag=null;
-  const crop=[...base.air.pathU,...base.creep.pathU,...slot.axis,...rows[rows.length-1].nom.outline];
-  for(const r of rows)for(const s of [r.nom,r.min])for(const p of s.creep.pathU)crop.push(p);
-  const xs=crop.map(p=>num(p[0])),ys=crop.map(p=>num(-p[1]));
-  const extent=a=>a.reduce(([lo,hi],v)=>[Math.min(lo,v),Math.max(hi,v)],[Infinity,-Infinity]);
-  const [x0,x1]=extent(xs),[y0,y1]=extent(ys),pad=Math.max(800,(x1-x0+y1-y0)*.09);
-  const home=[x0-pad,y0-pad,x1-x0+2*pad,y1-y0+2*pad];
-  let box=home;
-  function view(b){svg.setAttribute('viewBox',b.map(num).join(' '));box=b}
-  view(home);el('reset').onclick=()=>view(home);
-  svg.addEventListener('wheel',e=>{
-    e.preventDefault();
-    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
-    const [x,y,w,h]=box, k=e.deltaY>0?1.18:1/1.18;
-    if(w*k>home[2]*8||w*k<home[2]/100)return;
-    view([p.x+(x-p.x)*k,p.y+(y-p.y)*k,w*k,h*k]);
-  },{passive:false});
-  svg.onpointerdown=e=>{svg.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,box]};
-  svg.onpointermove=e=>{
-    if(!drag)return;
-    const [u,v,[x,y,w,h]]=drag, scale=svg.getScreenCTM().a;
-    view([x+(u-e.clientX)/scale,y+(v-e.clientY)/scale,w,h]);
-  };
-  svg.onlostpointercapture=svg.onpointercancel=svg.onpointerup=()=>{drag=null};
-  for(const c of document.querySelectorAll('[data-id]'))c.onchange=()=>{el(c.dataset.id).style.display=c.checked?'':'none'};
-  put('pair',base.air.pair.join(' ↔ ')+' / L'+rule.layer);
-  const selected=meta.findings.find(f=>f.layer===rule.layer && f.air.pair.every((net,i)=>net===base.air.pair[i]));
-  put('sources','最近空气路径 · '+sources(selected));
-  put('rule','当前配置 · '+rule.pd+' 计槽门槛 '+mm(rule.x,2)+' mm · 工艺下限 '+mm(rule.min,2)+' mm');
-  put('basis','沿面依据 '+rule.basis+' · 候选宽度 '+mm(slot.width,2)+' mm');
-  put('worstMode','最坏加工公差 w−'+mm(rule.tol,2));
-  function draw(){
-    const r=rows.find(row=>row.w===slider.valueAsNumber), s=mode==='base'?base:r[mode];
-    for(const b of document.querySelectorAll('[data-mode]'))b.setAttribute('aria-pressed',String(mode===b.dataset.mode));
-    for(const b of document.querySelectorAll('[data-width]'))b.setAttribute('aria-pressed',String(mode!=='base'&&Number(b.dataset.width)===r.w));
-    for(const k of ['nom','min'])el(k).setAttribute('d',mode==='base'?'':path(r[k].outline));
-    for(const k of ['creep','air'])el(k).setAttribute('points',s[k].pathU.map(pt).join(' '));
-    el('creep').setAttribute('stroke',s.creep.state==='PASS'?'#008161':s.creep.state==='FAIL'?'#d82c40':'#aa6c0a');
-    put('value',mm(r.w,2)+' mm');
-    const codes=[...new Set([...r.nom.codes,...r.min.codes])];
-    const msg=codes.includes('SLOT_UNMANUFACTURABLE')?'不可制造':
-      codes.includes('TOLERANCE_MARGIN_WARNING')?'公差告警，最坏宽度低于计槽门槛':
-      r.min.width>=rule.x?'最坏宽度达到计槽门槛':'低于计槽门槛';
-    put('alert','最坏 '+mm(r.min.width,2)+' mm · '+msg+(codes.length?' · '+codes.join(' / '):''));
-    el('alert').className=!codes.length&&r.min.width>=rule.x?'ok':'';
-    put('both','名义 '+r.nom.creep.state+' / 最坏 '+r.min.creep.state);
-    for(const [key,m] of [['surface',s.creep],['gap',s.air]]){
-      put(key+'State',m.state);el(key+'State').className=tone(m.state);
-      put(key+'Range',range(m)+' mm');
-      put(key+'Um','(['+(m.L??'—')+', '+(m.U??'—')+'] / '+(m.req??'—')+' µm)');
+const svg=el('view'), slider=el('width'), slots=meta.layers?.slots??[];
+const num=n=>{if(!Number.isFinite(n))throw Error('invalid geometry');return n};
+const pt=([x,y])=>num(x)+','+num(-num(y));
+const path=points=>points.length?'M'+points.map(pt).join('L')+'Z':'';
+const modes=document.querySelectorAll('[data-mode]'), ticks=document.querySelectorAll('[data-width]');
+const target=data?(meta.simulation?.finding??meta.findings.findIndex(f=>
+  f.layer===data.rule.layer && f.air.pair.every((net,i)=>net===data.base.air.pair[i]))):-1;
+let selected=-1, mode='creep', home, box, drag=null;
+
+// One SVG unit is one µm. Use the actual uniform screen scale, including viewBox padding.
+function tick(length){
+  const unit=10**Math.floor(Math.log10(length));
+  return [5,2,1].find(k=>k*unit<=length)*unit;
+}
+function ruler(){
+  if(!box||!svg.clientWidth)return;
+  const scale=svg.getScreenCTM().a;
+  if(!(scale>0))return;
+  const length=tick(Math.min(125,svg.clientWidth*.4)/scale);
+  el('scaleBar').style.width=length*scale+'px';
+  put('scaleLabel',Number((length/1000).toPrecision(4))+' mm');
+  if(el('grid').style.display==='none')return;
+  const step=Math.max(1000,tick(24/scale)), [x,y,w,h]=box;
+  const dx=svg.clientWidth/scale, dy=svg.clientHeight/scale;
+  const left=x+(w-dx)/2, top=y+(h-dy)/2, lines=[];
+  const x0=Math.ceil(left/step), y0=Math.ceil(top/step);
+  for(let i=0;i<=dx/step;i++)lines.push('M'+(x0+i)*step+','+top+'v'+dy);
+  for(let i=0;i<=dy/step;i++)lines.push('M'+left+','+(y0+i)*step+'h'+dx);
+  el('grid').setAttribute('d',lines.join(''));
+  put('gridStep','('+step/1000+' mm)');
+}
+function view(b){
+  box=b;svg.setAttribute('viewBox',b.map(num).join(' '));ruler();
+}
+function fit(f){
+  const crop=[...f.air.pathU,...f.creep.pathU,...f.worst.pathU];
+  for(const s of slots){
+    if(['creep','worst'].some(k=>f.detours?.[k]?.includes(s.id)||f.bridges?.[k]?.includes(s.id)))
+      crop.push(...s.outline);
+  }
+  if(selected===target){
+    crop.push(...data.base.creep.pathU,...data.slot.axis,...data.rows.at(-1).nom.outline);
+    for(const r of data.rows)for(const s of [r.nom,r.min])for(const p of s.creep.pathU)crop.push(p);
+  }
+  if(!crop.length)crop.push([0,0]);
+  let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity;
+  for(const [x,y] of crop){
+    x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,-y);y1=Math.max(y1,-y);
+  }
+  const pad=Math.max(800,(x1-x0+y1-y0)*.09);
+  home=[x0-pad,y0-pad,x1-x0+2*pad,y1-y0+2*pad];
+  view(home);
+}
+el('reset').onclick=()=>view(home);
+if(typeof ResizeObserver!=='undefined')new ResizeObserver(ruler).observe(svg);
+else window.addEventListener('resize',ruler);
+svg.addEventListener('wheel',e=>{
+  e.preventDefault();
+  const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+  const [x,y,w,h]=box, k=e.deltaY>0?1.18:1/1.18;
+  if(w*k>home[2]*8||w*k<home[2]/100)return;
+  view([p.x+(x-p.x)*k,p.y+(y-p.y)*k,w*k,h*k]);
+},{passive:false});
+svg.onpointerdown=e=>{svg.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,box]};
+svg.onpointermove=e=>{
+  if(!drag)return;
+  const [u,v,[x,y,w,h]]=drag, scale=svg.getScreenCTM().a;
+  view([x+(u-e.clientX)/scale,y+(v-e.clientY)/scale,w,h]);
+};
+svg.onlostpointercapture=svg.onpointercancel=svg.onpointerup=()=>{drag=null};
+for(const c of document.querySelectorAll('[data-id]'))c.onchange=()=>{
+  el(c.dataset.id).style.display=c.checked?'':'none';ruler();
+};
+
+function showTrial(r,active){
+  put('value',mm(r.w,2)+' mm');
+  for(const b of ticks)b.setAttribute('aria-pressed',String(active && Number(b.dataset.width)===r.w));
+  el('alert').hidden=!active;
+  if(!active)return;
+  const codes=[...new Set([...r.nom.codes,...r.min.codes])];
+  const msg=codes.includes('SLOT_UNMANUFACTURABLE')?'不可制造':
+    codes.includes('TOLERANCE_MARGIN_WARNING')?'公差告警，最坏宽度低于计槽门槛':
+    r.min.width>=data.rule.x?'最坏宽度达到计槽门槛':'低于计槽门槛';
+  put('alert','模拟 · 最坏 '+mm(r.min.width,2)+' mm · '+msg+(codes.length?' · '+codes.join(' / '):''));
+  el('alert').className=!codes.length&&r.min.width>=data.rule.x?'ok':'';
+}
+function drawCuts(f,trial,r){
+  const regular=[], bridged=[], notes=[];
+  if(trial)for(const outline of meta.simulation?.fixed_outlines??[])regular.push(path(outline));
+  for(const s of slots){
+    if(trial && s.id===meta.simulation?.slot_id)continue;
+    const bridge=!trial && f.bridges?.[mode]?.includes(s.id);
+    (bridge?bridged:regular).push(path(s.outline));
+    if(bridge||(!trial && f.detours?.[mode]?.includes(s.id))){
+      notes.push((bridge?'窄槽桥接':'沿面绕槽')+' · 既有槽 '+mm(s.width,2)+' mm，最坏 '+mm(s.minimum,2)+' mm');
     }
   }
-  el('original').onclick=()=>{slider.value=String(num(slot.width));mode='nom';draw()};
-  slider.oninput=()=>{if(mode==='base')mode='nom';draw()};
-  for(const b of document.querySelectorAll('[data-width]'))b.onclick=()=>{slider.value=b.dataset.width;slider.oninput()};
-  for(const b of document.querySelectorAll('[data-mode]'))b.onclick=()=>{mode=b.dataset.mode;draw()};
-  el('original').click();
+  const threshold=f.thresholds?.x_groove.required_mm;
+  if(notes.length && Number.isFinite(threshold))notes.push('计槽门槛 '+threshold.toFixed(3)+' mm');
+  el('existing').setAttribute('d',regular.join(''));
+  el('bridged').setAttribute('d',bridged.join(''));
+  const show=trial && mode!=='base';
+  for(const k of ['nom','min'])el(k).setAttribute('d',show?path(r[k].outline):'');
+  if(show)notes.push('模拟槽轮廓 · 实线名义 '+mm(r.nom.width,2)+' mm / 虚线最坏 '+mm(r.min.width,2)+' mm');
+  put('slotNote',notes.join(' · '));
 }
+let selection=null;
+function draw(){
+  const f=meta.findings[selected], trial=mode==='base'||mode==='nom'||mode==='min';
+  const r=selected===target?data.rows.find(row=>row.w===slider.valueAsNumber):null;
+  const s=trial?(mode==='base'?data.base:r[mode]):{creep:f[mode],air:f.air};
+  for(const b of modes){
+    const active=mode===b.dataset.mode;
+    b.setAttribute('aria-pressed',String(active));
+    if(active)put('reading',b.textContent);
+  }
+  const compare=trial&&mode!=='base';
+  if(r)showTrial(r,compare);
+  drawCuts(f,trial,r);
+  for(const k of ['creep','air'])el(k).setAttribute('points',s[k].pathU.map(pt).join(' '));
+  el('creep').setAttribute('stroke',s.creep.state==='PASS'?'#008161':s.creep.state==='FAIL'?'#d82c40':'#aa6c0a');
+  put('both',mode==='base'?'移除所选槽后的基线':
+    '名义 '+(compare?r.nom.creep:f.creep).state+' / 最坏 '+(compare?r.min.creep:f.worst).state);
+  for(const [key,m] of [['surface',s.creep],['gap',s.air]]){
+    put(key+'State',m.state);el(key+'State').className=tone(m.state);
+    put(key+'Range',range(m)+' mm');
+    put(key+'Um','(['+(m.L??'—')+', '+(m.U??'—')+'] / '+(m.req??'—')+' µm)');
+  }
+  selection={finding:selected,mode};
+  if(trial)selection.simulation={nominal:mode==='base'?0:r.w,sample:s,rule:data.rule};
+}
+
+const priority=['FAIL','UNMEASURED','PASS'];
+const order=meta.findings.map((f,i)=>({f,i})).sort((a,b)=>priority.indexOf(a.f.state)-priority.indexOf(b.f.state));
+const buttons=[];
+function selectPair(i){
+  selected=i;
+  const f=meta.findings[i], canSlide=i===target;
+  for(const {i:index} of order)buttons[index].setAttribute('aria-pressed',String(index===i));
+  for(const id of ['simulate','widthBox','presets'])el(id).hidden=!canSlide;
+  put('pair',pairName(f));put('sources','最近空气路径 · '+sources(f));
+  const layer=meta.layers?.copper[f.layer];
+  f.air.pair.forEach((net,j)=>{
+    const rings=layer?.[net]??(canSlide?data.slot.copper[j]:[]);
+    el(j?'right':'left').setAttribute('d',rings.map(path).join(''));
+  });
+  mode=f.worst.state==='FAIL'&&f.creep.state!=='FAIL'?'worst':'creep';
+  draw();fit(f);
+}
+function filter(failOnly){
+  el('all').setAttribute('aria-pressed',String(!failOnly));
+  el('fails').setAttribute('aria-pressed',String(failOnly));
+  for(const {f,i} of order)buttons[i].hidden=failOnly && f.state!=='FAIL';
+  if(buttons[selected]?.hidden)selectPair(order[0].i);
+}
+for(const {f,i} of order){
+  const button=element('button','','choice'), line=element('span','','row');
+  line.append(element('strong',pairName(f)),element('span',f.state,'badge '+tone(f.state)));
+  button.append(line,element('small',sources(f)),element('small','最坏裕量 '+mm(f.margin)+' mm'));
+  button.setAttribute('aria-controls','detail');
+  button.onclick=()=>selectPair(i);
+  buttons[i]=button;el('pairList').append(button);
+}
+put('all','全部 '+order.length);put('fails','仅违例 '+(meta.violations??0));
+el('fails').disabled=!meta.violations;
+el('all').onclick=()=>filter(false);el('fails').onclick=()=>filter(true);
+el('lab').hidden=!order.length;el('empty').hidden=!!data;
+if(data){
+  const {rule,slot}=data, kind=meta.simulation?.slot_id?'既有':'候选';
+  put('nomMode',kind+'槽模拟');put('original','恢复'+kind+'宽度');
+  put('rule','当前配置 · '+rule.pd+' 计槽门槛 '+mm(rule.x,2)+' mm · 工艺下限 '+mm(rule.min,2)+' mm');
+  put('basis','沿面依据 '+rule.basis+' · '+kind+'宽度 '+mm(slot.width,2)+' mm');
+  put('worstMode','模拟 · 最坏加工公差 w−'+mm(rule.tol,2));
+  slider.value=String(num(slot.width));
+  el('original').onclick=()=>{slider.value=String(slot.width);mode='nom';draw()};
+  slider.oninput=()=>{if(mode!=='min')mode='nom';draw()};
+  for(const b of ticks)b.onclick=()=>{slider.value=b.dataset.width;slider.oninput()};
+}
+for(const b of modes)b.onclick=()=>{mode=b.dataset.mode;draw()};
+filter(false);
+if(order.length)selectPair(target>=0?target:order[0].i);
+el('export').onclick=()=>{
+  const {layers,...summary}=meta;
+  summary.units='um';
+  summary.slots=slots.map(({id,width,minimum})=>({id,width,minimum}));
+  summary.selection=selection;
+  const blob=new Blob([JSON.stringify(summary,null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob), link=document.createElement('a');
+  link.href=url;link.download='creepguard-evidence.json';
+  document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
 </script></body></html>"""
