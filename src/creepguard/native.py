@@ -122,10 +122,19 @@ def _items(data) -> tuple[list, bool]:
         rows = data.get("violations", data.get("items"))
         if not isinstance(rows, list):
             return [], False
-        failed = data.get("failedItems", 0)
-        count = data.get("totalCount", len(rows))
+        if "violations" in data and "items" in data:
+            # Python list equality alone treats a JSON boolean as 0 or 1.
+            try:
+                if (not isinstance(data["items"], list)
+                        or json.dumps(data["items"], sort_keys=True, allow_nan=False)
+                        != json.dumps(rows, sort_keys=True, allow_nan=False)):
+                    return [], False
+            except (TypeError, ValueError, OverflowError):
+                return [], False
+        failed = data.get("failedItems")
+        count = data.get("totalCount")
         complete = (type(failed) is int and failed == 0
-                    and data.get("state", "passed") in ("passed", "failed")
+                    and data.get("state") in ("passed", "failed")
                     and type(count) is int and count == len(rows))
     elif isinstance(data, (list, tuple)):
         rows, complete = data, True
@@ -150,7 +159,7 @@ def diff_drc_violations(before_items, after_items) -> dict:
         for row in rows:
             try:
                 groups[_fingerprint(row)][side][_spacing(row)].append(row)
-            except (TypeError, ValueError, AttributeError):
+            except (TypeError, ValueError, OverflowError, AttributeError):
                 complete = False
     for left, right in groups.values():
         for distance in left.keys() & right.keys():
@@ -293,12 +302,15 @@ def verify_with_native_policy(geometry_status: str, *, require_native_drc: bool 
 
     report = value.get("drc")
     rows, complete = _items(report)
-    if not isinstance(report, dict) or "failedItems" not in report or not complete:
+    if not isinstance(report, dict) or not complete:
+        return verdict("DRC_INCOMPLETE")
+    try:
+        for row in rows:
+            _spacing(row)
+    except (ValueError, OverflowError):
         return verdict("DRC_INCOMPLETE")
     if report.get("state") == "failed" or rows:
         return {**verdict("DRC_FAIL", "FAIL"), "drc": report}
-    if report.get("state") != "passed" or report.get("totalCount") != 0:
-        return verdict("DRC_INCOMPLETE")
     return {**verdict("", "PASS"), "drc": report}
 
 
@@ -424,6 +436,9 @@ def native_compare_contract(geometry_status: str = "UNMEASURED", *, board_uuid: 
         reasons.append(doctor["code"])
     elif diff is None or not diff["complete"]:
         reasons.append("DRC_INCOMPLETE")
+    elif not evidence_kind or evidence_kind == "UNMEASURED":
+        # Retain the diff, but an unbound manifest cannot establish a regression on this PCB.
+        reasons.append("NATIVE_EVIDENCE_INCOMPLETE")
     elif diff["regression"] or slots_retained is False or manufacturing_slots_verified is False:
         status = "FAIL"
         if diff["regression"]:
@@ -433,8 +448,7 @@ def native_compare_contract(geometry_status: str = "UNMEASURED", *, board_uuid: 
         if manufacturing_slots_verified is False:
             reasons.append("MANUFACTURING_SLOT_MISMATCH")
     elif not all((board_uuid, valid_hashes, before_distances,
-                  after_distances, slots_retained is True, manufacturing_slots_verified is True,
-                  evidence_kind, evidence_kind != "UNMEASURED")):
+                  after_distances, slots_retained is True, manufacturing_slots_verified is True)):
         reasons.append("NATIVE_EVIDENCE_INCOMPLETE")
     if not rules_comparable:
         status = "UNMEASURED"

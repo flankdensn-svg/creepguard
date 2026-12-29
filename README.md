@@ -44,6 +44,8 @@ creepguard --help
 
 安装后可将下文的 `python -m creepguard.cli` 换成 `creepguard`。`doctor --json` 的 `checks` 列出解释器、依赖、Schema 冲突和客户端探测结果。缺客户端时预期退出 `2`，离线几何检查仍可使用。安装与 MCP 示例按当前接口编写，本轮未执行。
 
+报告从源码运行时优先读取 [仓库清单](benchmarks/real_projects/MANIFEST.json)。普通安装后在仓外运行时，报告通过 `importlib.resources` 读取随包发布的同一份清单。安装包不含原工程、缓存或基准脚本。`benchmarks/real_projects/fetch_real.py` 和 `benchmarks/verify_all.py` 均需在源码仓库根目录运行。
+
 ## 快速上手 · 在合成副本上走完闭环
 
 以下 PowerShell 示例从仓库根目录执行。每次创建独立临时目录，保留输入、基线和回执。`inspect` 找到已知违例时退出 `1`，可用 `$LASTEXITCODE` 查看。
@@ -126,6 +128,8 @@ python -m creepguard.cli fix $d --dry-run --config (Join-Path $d "creepguard_unc
 
 ### 基线与原生对照
 
+**实机同板复验需嘉立创 EDA 专业版 `V4.1.93+`**。`V4.1.70+` 仅保证内置 CLI，`V4.1.79+` 提供工程和文档就绪接口，`V4.1.93+` 提供 `checkDetailed`。缺少任一所需接口时，原生复验保持 `UNMEASURED`。
+
 在写回之后、回滚之前使用以下可选命令。`--before` 可传修复前的 `inspect` JSON、基线工程或原生 DRC JSON。实时请求须先在客户端打开并激活目标 PCB，提供匹配的会话 ID。
 
 ```powershell
@@ -135,6 +139,8 @@ python -m creepguard.cli verify $p --receipt $r --before $before --require-nativ
 ```
 
 对照清单须绑定 `board_uuid`、`before_sha256` 和 `after_sha256`，并提供 `native_rules`、`before_items`、`slots_retained`、`manufacturing_hashes`、`manufacturing_slots_verified` 及 `evidence_kind`。可提供 `after_items` 或按[实机对照指南](docs/NATIVE_COMPARE_GUIDE.md)采集实时后测。语料目录的 `MANIFEST.json` 只描述来源与缓存。原生格式定义和客户端探测都不能替代同板 DRC。缺客户端时，`--require-native-drc` 或 `--native-compare` 返回 `2 / CLI_NOT_INSTALLED`，JSON 保留已知几何 `FAIL`。
+
+比较 DRC 明细时可传条目列表（含 `[]`）或完整结果对象。对象须含 `state`、`failedItems`、`totalCount` 和 `violations` 或 `items`。两份列表同时出现时内容必须一致。不得用空列表代填未采集的明细。
 
 ## MCP · 六个工具
 

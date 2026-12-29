@@ -24,6 +24,8 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 
 ## 写回与复验
 
+**实机同板复验需嘉立创 EDA 专业版 `V4.1.93+`**。先核对客户端版本和接口。`V4.1.70+` 仅保证内置 CLI，`V4.1.79+` 提供工程和文档就绪接口，`V4.1.93+` 提供 `checkDetailed`。缺少所需接口时保留原生 `UNMEASURED`。
+
 只在用户明确批准具体工程副本和本次方案后运行 `creepguard fix P --apply --receipt R.json`。回执副本须用新路径，`os.link` 独占发布。记录回执、备份、前后 SHA-256。若返回 `APPLIED / RECEIPT_COPY_FAILED` 且退出 `2`，PCB 已写入。使用响应 `receipt` 指向的原始回执，禁止重试写入或使用冲突文件。若工程或配置变化，重新预演并确认。回滚需要单独授权，使用 `creepguard rollback P --receipt R.json`。遇到 `STALE_FILE` 停止，保留现场，禁止强制覆盖。
 
 | 操作 | 安全调用与核对 |

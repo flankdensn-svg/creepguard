@@ -27,11 +27,13 @@ $probe
 [IO.File]::WriteAllText((Join-Path $run "doctor.json"), ($probe -join "`n"))
 if ($rc -ne 0) { throw "先处理 doctor 诊断，保留原生未测状态" }
 $exe = ($probe | ConvertFrom-Json).checks.'lceda-pro'.command[0]
-# 转存三板前先核对客户端版本（须 ≥ V4.1.93）及三个关键 API 是否存在
+# 转存三板前先核对客户端版本（须 ≥ V4.1.93）及三个关键 API 的完整签名
+# 官方依据：https://prodocs.lceda.cn/cn/api/guide/cli.html （“查看方法的完整签名”）
+# 逐项核对返回的 ok 和方法签名；任意一项查不到则保持 UNMEASURED
 & $exe --help
-& $exe doc api --search "checkDetailed"
-& $exe doc api --search "waitForDocumentReady"
-& $exe doc api --search "waitForReady"
+& $exe doc api --class-name PCB_Drc --method-name checkDetailed
+& $exe doc api --class-name DMT_Project --method-name waitForReady
+& $exe doc api --class-name DMT_EditorControl --method-name waitForDocumentReady
 ```
 
 缺客户端时记录 `CLI_NOT_INSTALLED`、退出 `2`，保留已有几何结果。若使用非默认安装路径，可先把 `$env:LCEDA_PRO_BIN` 指向实际可执行文件，再重新探测。

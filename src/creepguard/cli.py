@@ -9,7 +9,7 @@ import math
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
-from importlib import import_module
+from importlib import import_module, resources
 from itertools import combinations
 from pathlib import Path
 from time import perf_counter
@@ -447,9 +447,10 @@ def _verify(project, config, before, *, require_native_drc, native_compare, mani
     if not isinstance(evidence, dict):
         raise OperationError("INVALID_MANIFEST")
     # The manifest can supply comparison evidence, never a verdict or executable.
-    if (evidence.get("board_uuid", a.board.board_uuid) != a.board.board_uuid
-            or evidence.get("after_sha256", a.sha) != a.sha
-            or (old_hash and evidence.get("before_sha256", old_hash) != old_hash)):
+    expected = {"board_uuid": a.board.board_uuid, "after_sha256": a.sha}
+    if old_hash:
+        expected["before_sha256"] = old_hash
+    if any(key in evidence and evidence[key] != value for key, value in expected.items()):
         raise OperationError("MANIFEST_MISMATCH")
     if items is None and native_compare:
         items = evidence.get("before_items")
@@ -462,8 +463,8 @@ def _verify(project, config, before, *, require_native_drc, native_compare, mani
         if not native_compare or after_items is None:
             after_items = live.get("drc")
     if native_compare:
-        bound = (evidence.get("board_uuid") == a.board.board_uuid
-                 and evidence.get("after_sha256") == a.sha)
+        # A baseline or receipt cannot supply a missing binding on the manifest's behalf.
+        bound = bool(old_hash) and expected.keys() <= evidence.keys()
         comparison = native.native_compare_contract(
             a.geometry, board_uuid=a.board.board_uuid,
             conductor_pairs=[[t.net_a, t.net_b] for t in a.targets],
@@ -494,7 +495,7 @@ def _verify(project, config, before, *, require_native_drc, native_compare, mani
         if live and after_items is not None:
             diff["drc"] = native.diff_drc_violations(items, after_items)
             if diff["drc"]["status"] != "PASS":
-                reasons.append("DRC_REGRESSION" if diff["drc"]["regression"] else "DRC_INCOMPLETE")
+                reasons.append("DRC_REGRESSION" if diff["drc"]["complete"] else "DRC_INCOMPLETE")
                 status = _state([status, diff["drc"]["status"]])
         else:
             diff["drc"] = {"status": "UNMEASURED", "code": "DRC_INCOMPLETE"}
@@ -571,20 +572,26 @@ def _save(path, text):
     path.write_text(text, encoding="utf-8")
 
 
+def _real_project_manifest():
+    src = Path(__file__).resolve().parent.parent
+    manifest = src.parent / "benchmarks/real_projects/MANIFEST.json"
+    if src.name != "src" or not manifest.is_file():
+        manifest = resources.files("creepguard").joinpath("data", "MANIFEST.json")
+    return json.loads(manifest.read_bytes()) if manifest.is_file() else {}
+
+
 def _evidence_kind(a):
     """Only a matching, repository-pinned project entry can attest open-source origin."""
     if ("synthetic" in a.project.source_path.parts
             or a.project.metadata.get("evidence_kind") in ("SYNTHETIC", "SYNTHETIC(E1/E2)")):
         return "SYNTHETIC(E1/E2)"
-    manifest = Path(__file__).resolve().parents[2] / "benchmarks/real_projects/MANIFEST.json"
-    if manifest.is_file():
-        data = json.loads(manifest.read_bytes())
-        entries = data.get("projects", []) if isinstance(data, dict) else data
-        for item in entries:
-            if (isinstance(item, dict) and item.get("sha256") == a.project.sha256
-                    and item.get("board_uuid") == a.board.board_uuid
-                    and all(item.get(k) for k in ("url", "commit", "license"))):
-                return "REAL_OPENSOURCE"
+    data = _real_project_manifest()
+    entries = data.get("projects", []) if isinstance(data, dict) else data
+    for item in entries:
+        if (isinstance(item, dict) and item.get("sha256") == a.project.sha256
+                and item.get("board_uuid") == a.board.board_uuid
+                and all(item.get(k) for k in ("url", "commit", "license"))):
+            return "REAL_OPENSOURCE"
     return "LOCAL_GEOMETRY"
 
 
@@ -791,7 +798,10 @@ def _parser():
         elif name == "verify":
             sub.add_argument("--before", type=Path)
             sub.add_argument("--session", help="原生 DRC 目标会话 ID，需已打开并激活目标 PCB")
-            sub.add_argument("--require-native-drc", action="store_true")
+            sub.add_argument("--require-native-drc", action="store_true",
+                             help="实机同板复验需嘉立创 EDA 专业版 V4.1.93+。"
+                                  "V4.1.70+ 仅保证内置 CLI，V4.1.79+ 提供就绪接口，"
+                                  "V4.1.93+ 提供 checkDetailed。")
             sub.add_argument("--native-compare", action="store_true")
             sub.add_argument("--manifest", type=Path)
         elif name == "report":
@@ -803,6 +813,10 @@ def _parser():
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Redirected Windows streams can default to GBK, including argparse's error stream.
+    for stream in (sys.stdout, sys.stderr):
+        if reconfigure := getattr(stream, "reconfigure", None):
+            reconfigure(encoding="utf-8", errors="replace")
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "mcp":
