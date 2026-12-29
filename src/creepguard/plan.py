@@ -1,0 +1,522 @@
+"""Bounded, same-face synthesis. All geometry here is in mm.
+
+Pass the SHA-256 of the individual .epcb2 source (LoadedProject.source_hashes)
+and the complete set of affected net pairs. Pass the parsed PCB document
+for REGION records and any additional courtyard polygons via keep_outs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass, field
+from itertools import pairwise
+
+from shapely import STRtree, union_all
+from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry.base import BaseGeometry
+
+from .air import AirMeasurement, compute_clearance
+from .creep import CreepMeasurement, SlotInput, measure_pair_both_distances
+from .domain import UNKNOWN_DOMAIN
+from .fab import FabProfile, evaluate_slot_effectiveness
+from .log import Diagnostic, Document
+from .model import BoardIR, XY, parse_pcb_path
+from .rules import RULE_UNVERIFIED, SPEC_UNCONFIRMED, PairThresholds, trace_pair_thresholds
+from .units import pcb_mm
+
+CLEARANCE_FAIL = "CLEARANCE_FAIL"
+COPPER_HIT = "COPPER_HIT"
+WEB_FAIL = "WEB_FAIL"
+KEEP_OUT = "KEEP_OUT"
+REPOUR_REQUIRED = "REPOUR_REQUIRED"
+SEARCH_LIMIT = "SEARCH_LIMIT"
+TOL_UNKNOWN = "TOL_UNKNOWN"
+MISSING_POURED_CACHE = "MISSING_POURED_CACHE"
+UNVERIFIED_PLANE = "UNVERIFIED_PLANE"
+
+BEAM_WIDTH = 4
+MAX_SLOTS = 3
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Slot:
+    """Centres of the two round ends, and the nominal cutter diameter."""
+
+    start: XY
+    end: XY
+    width_mm: float
+
+    def __post_init__(self) -> None:
+        if (len(self.start) != 2 or len(self.end) != 2
+                or any(type(v) not in (float, int) or not math.isfinite(v)
+                       for v in (*self.start, *self.end, self.width_mm)) or self.width_mm <= 0):
+            raise ValueError("invalid slot geometry")
+        a, b = sorted(tuple(float(v) if v else 0.0 for v in p) for p in (self.start, self.end))
+        if a == b:
+            raise ValueError("slot axis has zero length")
+        object.__setattr__(self, "start", a)
+        object.__setattr__(self, "end", b)
+        object.__setattr__(self, "width_mm", float(self.width_mm))
+
+    @property
+    def axis(self) -> LineString:
+        return LineString([self.start, self.end])
+
+    @property
+    def area_mm2(self) -> float:
+        return self.width_mm * math.dist(self.start, self.end) + math.pi * (self.width_mm / 2)**2
+
+    def sweep_radius(self, fab: FabProfile) -> float:
+        if fab.position_err_mm is None:
+            raise ValueError(TOL_UNKNOWN)
+        return (self.width_mm + fab.slot_width_tol_mm) / 2 + fab.position_err_mm
+
+    @classmethod
+    def from_fill_path(cls, path: list) -> Slot | None:
+        """Recognize the two tangent lines and positive semicircles written by M5."""
+        if not isinstance(path, list) or len(path) != 1 or not isinstance(path[0], list):
+            return None
+        p = path[0]
+        if (len(p) != 16 or p[2] != "L" or p[9] != "L" or p[5:7] != ["ARC", 180]
+                or p[12:14] != ["ARC", 180] or p[:2] != p[-2:]):
+            return None
+        a, b, c, d = [(pcb_mm(p[i]), pcb_mm(p[i+1])) for i in (0, 3, 7, 10)]
+        length = math.dist(a, b)
+        width = math.dist(a, d)
+        if not length or not width:
+            return None
+        nx, ny = (a[1] - b[1]) / length, (b[0] - a[0]) / length
+        if any(math.dist((x + width * nx, y + width * ny), opposite) > 1e-10
+               for (x, y), opposite in ((a, d), (b, c))):
+            return None
+        # Remove conversion noise at exact width boundaries such as 1.2 mm.
+        start = ((a[0]+d[0])/2, (a[1]+d[1])/2)
+        end = ((b[0]+c[0])/2, (b[1]+c[1])/2)
+        return cls(start, end, round(width, 12))
+
+
+@dataclass(frozen=True, slots=True)
+class PairTarget:
+    net_a: str
+    net_b: str
+    thresholds: PairThresholds
+    layer_id: int = 1
+    air_tol_mm: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class PairCheck:
+    clearance: AirMeasurement
+    creepage: CreepMeasurement | None
+
+    @property
+    def passed(self) -> bool:
+        return (self.clearance.state == "PASS" and self.creepage is not None
+                and self.creepage.state == "PASS")
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftSuggestion:
+    net_a: str
+    net_b: str
+    direction: XY | None  # move B away from A, or retreat A along the opposite normal
+    min_shift_mm: float
+
+
+@dataclass(frozen=True, slots=True)
+class Counterfactual:
+    omitted_slot: Slot
+    without_nominal: tuple[PairCheck, ...]
+    without_worst: tuple[PairCheck, ...]
+
+
+def compute_plan_id(board_sha256: str, board_uuid: str, slots: tuple[Slot, ...], rules: dict) -> str:
+    payload = [board_sha256, board_uuid, [asdict(s) for s in sorted(slots)], rules]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class FixPlan:
+    plan_id: str
+    board_sha256: str
+    status: str
+    slots: tuple[Slot, ...]
+    before: tuple[PairCheck, ...]
+    after_nominal: tuple[PairCheck, ...]
+    after_worst: tuple[PairCheck, ...]
+    counterfactuals: tuple[Counterfactual, ...]
+    refusal_codes: tuple[str, ...]
+    shift_suggestions: tuple[ShiftSuggestion, ...]
+    diagnostics: tuple[Diagnostic, ...]
+    board_uuid: str = ""
+    rules_snapshot: dict = field(default_factory=dict)
+    before_nominal: tuple[PairCheck, ...] = ()
+
+    def writable(self) -> bool:
+        targets = self.rules_snapshot.get("targets", [])
+        return (self.status == "PLANNED" and 0 < len(self.slots) <= MAX_SLOTS
+                and not self.refusal_codes and bool(targets)
+                and len(self.after_nominal) == len(self.after_worst) == len(targets)
+                and all(t["thresholds"]["write_allowed"] is True for t in targets)
+                and all(p.passed for p in (*self.after_nominal, *self.after_worst))
+                and self.plan_id == compute_plan_id(self.board_sha256, self.board_uuid,
+                                                    self.slots, self.rules_snapshot))
+
+
+def _board_blocks(board: BoardIR, fab: FabProfile) -> set[str]:
+    codes = set()
+    if board.has_missing_poured:
+        codes.add(MISSING_POURED_CACHE)
+    if board.has_unverified_plane:
+        codes.add(UNVERIFIED_PLANE)
+    if fab.position_err_mm is None:
+        codes.add(TOL_UNKNOWN)
+    if not isinstance(board.outline, Polygon) or board.outline.is_empty or not board.outline.is_valid:
+        codes.add("INVALID_OUTLINE")
+    for note in board.diagnostics:
+        if note.code.startswith(("INVALID_", "DEGENERATE_")) or note.code in (
+            "MISSING_FOOTPRINT", "UNSUPPORTED_BEZIER", "ORPHAN_POURED", "UNKNOWN_VIA_SPAN",
+        ):
+            codes.add(note.code)
+    return codes
+
+
+def document_keep_outs(doc: Document) -> list[BaseGeometry]:
+    """BoardIR does not retain board-level PROHIBIT records. Protect their full extent."""
+    result = []
+    for row in doc.of_type("REGION", "KEEP_OUT", "KEEPOUT"):
+        if row.type == "REGION" and row.data.get("regionType") == "CONSTRAINT":
+            continue
+        path = row.data.get("path")
+        if not isinstance(path, list) or not path:
+            raise ValueError(KEEP_OUT)
+        for ring in path if isinstance(path[0], list) else [path]:
+            polygon = parse_pcb_path(ring, [])
+            if polygon is None:
+                raise ValueError(KEEP_OUT)
+            result.append(polygon)
+    return result
+
+
+def _distance(index: STRtree, axis: LineString) -> float:
+    return axis.distance(index.geometries[index.nearest(axis)]) if len(index) else math.inf
+
+
+class _Obstacles:
+    """Keep exact capsule distances for all limits, even at rounded tips."""
+
+    def __init__(self, board: BoardIR, fab: FabProfile, keep_outs: Iterable[BaseGeometry]):
+        self.fab = fab
+        self.outline = board.outline
+        self.copper = STRtree([f.geom for f in board.copper])
+        self.holes = [h.geom for h in board.holes]
+        self.blocks = _board_blocks(board, fab)
+        protected = list(keep_outs)
+        parts = defaultdict(list)
+        for part in board.components:
+            parts[part.ref].append(Point(part.x, part.y))
+        for feature in (*board.copper, *board.holes):
+            if feature.component_ref:
+                parts[feature.component_ref].append(feature.geom)
+        protected.extend(union_all(shapes).convex_hull for shapes in parts.values())
+        self.protected = STRtree(protected)
+        pours = []
+        for pour in board.pours:
+            path = pour.path
+            for ring in path if path and isinstance(path[0], list) else [path]:
+                polygon = parse_pcb_path(ring, [])
+                if polygon is None:
+                    self.blocks.add(REPOUR_REQUIRED)
+                else:
+                    pours.append(polygon)
+        self.pours = STRtree(pours)
+
+    def check(self, slots: tuple[Slot, ...]) -> set[str]:
+        if self.blocks:
+            return set(self.blocks)
+        fab = self.fab
+        codes = set()
+        axes = []
+        for slot in slots:
+            if slot.width_mm < fab.min_slot_width_mm:
+                codes.add("SLOT_UNMANUFACTURABLE")
+            axis = slot.axis
+            extra = fab.slot_width_tol_mm / 2 + fab.position_err_mm
+            radius = slot.sweep_radius(fab)
+            if _distance(self.copper, axis) < radius + fab.default_copper_to_slot_mm:
+                codes.add(COPPER_HIT)
+            if _distance(self.pours, axis) <= radius:
+                codes.add(REPOUR_REQUIRED)
+            if _distance(self.protected, axis) <= radius:
+                codes.add(KEEP_OUT)
+            if (not self.outline.covers(axis)
+                    or axis.distance(self.outline.exterior) < radius + fab.min_edge_bridge_mm):
+                codes.add(WEB_FAIL)
+            for hole in self.holes:
+                gap = axis.distance(hole) - radius - extra
+                if gap <= 0:
+                    codes.add(KEEP_OUT)
+                if gap < fab.min_slot_web_mm:
+                    codes.add(WEB_FAIL)
+            if any(axis.distance(ring) < radius + fab.min_slot_web_mm for ring in self.outline.interiors):
+                codes.add(WEB_FAIL)
+            for other, r in axes:
+                if axis.distance(other) < radius + r + fab.min_slot_web_mm:
+                    codes.add(WEB_FAIL)
+            axes.append((axis, radius))
+        if not codes:
+            # Circumscribe the rounded caps so polygonization cannot hide a severed web.
+            cuts = [axis.buffer(r / math.cos(math.pi / 128), quad_segs=32) for axis, r in axes]
+            remaining = self.outline.difference(union_all([*self.holes, *cuts]))
+            if remaining.is_empty or not isinstance(remaining, Polygon) or not remaining.is_valid:
+                codes.add(WEB_FAIL)
+        return codes
+
+
+def slot_refusal_codes(board: BoardIR, slots: Iterable[Slot], *, fab: FabProfile = FabProfile(),
+                       keep_outs: Iterable[BaseGeometry] = ()) -> tuple[str, ...]:
+    """Check an entire proposed batch, including mutual webs."""
+    return tuple(sorted(_Obstacles(board, fab, keep_outs).check(tuple(slots))))
+
+
+def _existing_cuts(board: BoardIR, fab: FabProfile, doc: Document | None) -> list[SlotInput]:
+    # An arbitrary cutout carries no nominal cutter size in BoardIR. Only
+    # credit a disk known to fit, never its (possibly much wider) bounding box.
+    result = []
+    for hole in board.holes:
+        if doc and hole.source_type == "FILL" and not hole.component_ref:
+            row = doc.records.get(hole.source_id)
+            if row and row.type == "FILL" and row.data.get("layerId") == 12:
+                path = row.data.get("path")
+                slot = Slot.from_fill_path(path)
+                if slot and hole.geom.equals_exact(parse_pcb_path(path[0], []), 0):
+                    result.append(SlotInput(hole.source_id, slot.axis, slot.width_mm, True,
+                                            fab.slot_width_tol_mm))
+                    continue
+        center = hole.geom.representative_point()
+        width = 2 * center.distance(hole.geom.boundary)
+        if width > 0:
+            result.append(SlotInput(hole.source_id, center, width, True, fab.slot_width_tol_mm))
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class _Pair:
+    target: PairTarget
+    a: BaseGeometry
+    b: BaseGeometry
+
+    def labels(self) -> dict:
+        t = self.target
+        return dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, tol_mm=t.air_tol_mm)
+
+    def suggestion(self, air: AirMeasurement) -> ShiftSuggestion:
+        a, b = air.point_a, air.point_b
+        if a == b:
+            a, b = self.a.centroid.coords[0], self.b.centroid.coords[0]
+        d = math.dist(a, b)
+        direction = ((b[0] - a[0]) / d, (b[1] - a[1]) / d) if d else None
+        return ShiftSuggestion(air.net_a, air.net_b, direction,
+                               self.target.thresholds.clearance.required_mm - air.lower_mm)
+
+
+@dataclass(frozen=True, slots=True)
+class _Batch:
+    slots: tuple[Slot, ...]
+    nominal: tuple[PairCheck, ...]
+    worst: tuple[PairCheck, ...]
+    margins: tuple[float, ...]
+
+    @property
+    def passed(self) -> bool:
+        return all(p.passed for p in (*self.nominal, *self.worst))
+
+    def rank(self) -> tuple:
+        return (-min(self.margins), len(self.slots), sum(s.area_mm2 for s in self.slots), self.slots)
+
+    def beam_rank(self) -> tuple:
+        # Equal bottlenecks are common on repeated channels. Prefer progress
+        # on the next-worst pair before breaking a partial tie on area.
+        return (tuple(-m for m in sorted(self.margins)), *self.rank()[1:])
+
+
+def _measure(board: BoardIR, pairs: list[_Pair], existing: list[SlotInput],
+             fab: FabProfile, slots: tuple[Slot, ...]) -> _Batch:
+    cuts = existing + [SlotInput(f"new-{i}", s.axis, s.width_mm, True, fab.slot_width_tol_mm)
+                       for i, s in enumerate(slots, 1)]
+    nominal, worst, margins = [], [], []
+    for pair in pairs:
+        req = pair.target.thresholds
+        air, n, w = measure_pair_both_distances(
+            pair.a, pair.b, board.outline, cuts, req.x_groove.required_mm,
+            required_clearance_mm=req.clearance.required_mm,
+            required_creepage_mm=req.creepage.required_mm, **pair.labels())
+        nominal.append(PairCheck(air, n))
+        worst.append(PairCheck(air, w))
+        margins.append(min(air.lower_mm - req.clearance.required_mm,
+                           min(n.lower_mm, w.lower_mm) - req.creepage.required_mm))
+    return _Batch(slots, tuple(nominal), tuple(worst), tuple(margins))
+
+
+def _candidates(pair: _Pair, path: tuple[XY, ...], widths: tuple[float, ...]) -> Iterator[Slot]:
+    """Try the segment normal, offsets and oblique cuts in a deterministic order."""
+    req = pair.target.thresholds.creepage.required_mm
+    for a, b in sorted(pairwise(path), key=lambda edge: -math.dist(*edge)):
+        d = math.dist(a, b)
+        if not d:
+            continue
+        x, y = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+        u, v = (b[0] - a[0]) / d, (b[1] - a[1]) / d
+        # A shortest path between parallel pads often starts at one corner.
+        # Include the symmetric cut about the pads' projected centres.
+        centres = [g.centroid.coords[0] for g in (pair.a, pair.b)]
+        offset = sum((cy - y) * u - (cx - x) * v for cx, cy in centres) / 2
+        span = max(abs(v) * (g.bounds[2] - g.bounds[0]) +
+                   abs(u) * (g.bounds[3] - g.bounds[1]) for g in (pair.a, pair.b))
+        reach = math.sqrt(max(0.0, req**2 - d**2))
+        lengths = dict.fromkeys((max(0.5, span + reach), req, max(0.5, req / 2), 1.0))
+        variants = [(0, 0, 0), (0.25, 0, 0), (-0.25, 0, 0), (0, 0, 15), (0, 0, -15)]
+        if abs(offset) > 1e-6:
+            variants.insert(1, (0, offset, 0))
+        for width in widths:
+            for length in lengths:
+                for along, normal, degrees in variants:
+                    cx, cy = x + along*u - normal*v, y + along*v + normal*u
+                    angle = math.radians(degrees)
+                    dx = (-v*math.cos(angle) - u*math.sin(angle)) * length / 2
+                    dy = (u*math.cos(angle) - v*math.sin(angle)) * length / 2
+                    yield Slot((cx - dx, cy - dy), (cx + dx, cy + dy), width)
+
+
+def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, board_sha256: str,
+             fab: FabProfile = FabProfile(), keep_outs: Iterable[BaseGeometry] = (),
+             document: Document | None = None) -> FixPlan:
+    """Return a preview or a validated plan, never modify the board or the source."""
+    targets = (targets,) if isinstance(targets, PairTarget) else tuple(targets)
+    rules = {"fab": asdict(fab), "targets": [
+        dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, air_tol_mm=t.air_tol_mm,
+             thresholds=trace_pair_thresholds(t.thresholds)) for t in targets]}
+    notes = []
+    before = _Batch((), (), (), ())
+
+    def result(status: str, codes=(), *, chosen=None, suggestions=(), comparisons=()) -> FixPlan:
+        slots = chosen.slots if chosen else ()
+        return FixPlan(compute_plan_id(board_sha256, board.board_uuid, slots, rules), board_sha256,
+                       status, slots, before.worst, chosen.nominal if chosen else (),
+                       chosen.worst if chosen else (), tuple(comparisons), tuple(dict.fromkeys(codes)),
+                       tuple(suggestions), tuple(notes), board.board_uuid, rules, before.nominal)
+
+    reasons = []
+    for t in targets:
+        thresholds = t.thresholds
+        if thresholds.write_allowed is not True:
+            reasons.extend(thresholds.refusal_reasons)
+            for req in (thresholds.creepage, thresholds.clearance, thresholds.x_groove):
+                notes.extend(req.diagnostics)
+                reasons.extend(n.code for n in req.diagnostics
+                               if n.code in (SPEC_UNCONFIRMED, UNKNOWN_DOMAIN))
+            reasons.append(RULE_UNVERIFIED)
+    if reasons:
+        return result("REFUSED", reasons)
+    blocks = _board_blocks(board, fab)
+    if blocks:
+        return result("REFUSED", sorted(blocks))
+    if not targets:
+        return result("REFUSED", [UNKNOWN_DOMAIN])
+
+    pairs, air_checks, shifts = [], [], []
+    for t in targets:
+        if t.layer_id not in (1, 2):
+            return result("REFUSED", ["UNSUPPORTED_LAYER"])
+        if not t.net_a or not t.net_b or t.net_a == t.net_b or UNKNOWN_DOMAIN in (t.net_a, t.net_b):
+            return result("REFUSED", [UNKNOWN_DOMAIN])
+        a, b = (union_all([c.geom for c in board.copper
+                           if c.net_name == net and c.layer_id == t.layer_id])
+                for net in (t.net_a, t.net_b))
+        if a.is_empty or b.is_empty:
+            return result("REFUSED", ["MISSING_CONDUCTOR"])
+        pair = _Pair(t, a, b)
+        pairs.append(pair)
+        required = t.thresholds.clearance.required_mm
+        air = compute_clearance(a, b, required, **pair.labels())
+        air_checks.append(PairCheck(air, None))
+        if air.lower_mm < required or air.upper_mm < required:
+            shifts.append(pair.suggestion(air))
+    if shifts:
+        before = _Batch((), tuple(air_checks), tuple(air_checks), ())
+        return result("REFUSED", [CLEARANCE_FAIL], suggestions=shifts)
+
+    if document is not None:
+        if document.doc_type != "PCB" or document.doc_uuid != board.board_uuid:
+            return result("REFUSED", ["INVALID_TARGET_DOCUMENT"])
+        try:
+            keep_outs = (*keep_outs, *document_keep_outs(document))
+        except ValueError:
+            return result("REFUSED", [KEEP_OUT])
+    obstacles = _Obstacles(board, fab, keep_outs)
+    if obstacles.blocks:
+        return result("REFUSED", sorted(obstacles.blocks))
+    existing = _existing_cuts(board, fab, document)
+    before = _measure(board, pairs, existing, fab, ())
+    if before.passed:
+        return result("NO_CHANGE", chosen=before)
+    if any(not p.creepage.path_points_mm for p in (*before.nominal, *before.worst)):
+        return result("REFUSED", ["NO_SURFACE_PATH"])
+    x = max(t.thresholds.x_groove.required_mm for t in targets)
+    tool = evaluate_slot_effectiveness(1.6, x, fab)
+    widths = tuple(dict.fromkeys((tool.preferred_auto_slot_width_mm, max(1.2, tool.min_auto_slot_width_mm))))
+    air_bound = min(p.clearance.lower_mm - t.thresholds.clearance.required_mm
+                    for p, t in zip(before.worst, targets))
+    rejected = Counter()
+    seen = set()
+    beam = [before]
+    best = None
+    for _ in range(MAX_SLOTS):
+        children = []
+        for batch in beam:
+            index = min((i for i, check in enumerate(batch.worst)
+                         if not check.passed or not batch.nominal[i].passed), key=batch.margins.__getitem__)
+            path = batch.worst[index].creepage.path_points_mm
+            for slot in _candidates(pairs[index], path, widths):
+                slots = tuple(sorted((*batch.slots, slot)))
+                if slots in seen:
+                    continue
+                seen.add(slots)
+                if (best and min(best.margins) >= air_bound
+                        and sum(s.area_mm2 for s in slots) > best.rank()[2]):
+                    continue
+                codes = obstacles.check(slots)
+                if codes:
+                    rejected.update(codes)
+                    continue
+                # Every accepted expansion sees the entire board and both
+                # states, including targets that were already compliant.
+                trial = _measure(board, pairs, existing, fab, slots)
+                if any(not p.creepage.path_points_mm or p.clearance.state != "PASS"
+                       for p in (*trial.worst, *trial.nominal)):
+                    rejected["UNMEASURED"] += 1
+                    continue
+                if trial.passed:
+                    if best is None or trial.rank() < best.rank():
+                        best = trial
+                else:
+                    children.append(trial)
+        # No deeper batch can improve on the independent air margin at equal cost.
+        if not children or (best and min(best.margins) >= air_bound):
+            break
+        beam = sorted(children, key=_Batch.beam_rank)[:BEAM_WIDTH]
+    notes.extend(Diagnostic(code, f"{count} rejected batches") for code, count in sorted(rejected.items()))
+    if best is None:
+        notes.append(Diagnostic(SEARCH_LIMIT, "bounded search exhausted, feasibility unknown"))
+        return result("REFUSED", [SEARCH_LIMIT, *sorted(rejected)])
+    comparisons = []
+    for i, slot in enumerate(best.slots):
+        remaining = best.slots[:i] + best.slots[i+1:]
+        alt = _measure(board, pairs, existing, fab, remaining) if remaining else before
+        comparisons.append(Counterfactual(slot, alt.nominal, alt.worst))
+    return result("PLANNED", chosen=best, comparisons=comparisons)

@@ -107,8 +107,11 @@ class PairRule:
     required_creepage_mm: float | None = None
     required_clearance_mm: float | None = None
     clearance_basis: str = ""
+    spec_confirmed: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.spec_confirmed) is not bool:
+            raise ValueError("spec_confirmed must be a boolean")
         for key in ("a", "b"):
             value = getattr(self, key)
             if isinstance(value, (list, tuple)):

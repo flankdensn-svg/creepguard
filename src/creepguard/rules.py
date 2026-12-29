@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from dataclasses import astuple, dataclass, replace
 from decimal import ROUND_CEILING, Decimal
 from math import isfinite
+from unicodedata import normalize
 
 from .domain import UNKNOWN_DOMAIN, PairRule
 from .log import Diagnostic
@@ -22,6 +23,7 @@ from .log import Diagnostic
 VERIFIED_PUBLIC = "VERIFIED_PUBLIC"
 PROJECT_SPEC_VERIFIED = "PROJECT_SPEC_VERIFIED"
 RULE_UNVERIFIED = "RULE_UNVERIFIED"
+SPEC_UNCONFIRMED = "SPEC_UNCONFIRMED"
 _BLOCKED_STATES = (UNKNOWN_DOMAIN, "FAIL", "UNMEASURED")
 _60664 = "IEC 60664-1"
 _62368 = "IEC 62368-1"
@@ -227,8 +229,11 @@ def _ipc(pair: PairRule, cfg: Mapping) -> tuple[float, tuple[RuleEntry, ...]]:
 
 def _spec_ref(basis: str) -> str:
     ref = basis.strip() if isinstance(basis, str) else ""
-    key = ref.upper()
-    if key in ("EXPLICIT", "UNKNOWN") or UNKNOWN_DOMAIN in key or "UNVERIFIED" in key:
+    key = "".join(normalize("NFKC", ref).casefold().split())
+    if not any(c.isalnum() for c in key) or any(word in key for word in (
+        "explicit", "unknown", "unverified", "unconfirmed", "待确认", "待定", "未确认",
+        "待核实", "未核验", "tbd", "todo", "pending", "none", "n/a", "null", "placeholder",
+    )):
         return ""
     return ref
 
@@ -262,10 +267,11 @@ def _resolve_metric(pair_rule: PairRule, cfg: Mapping, metric: str,
             else:
                 spec, basis = pair_rule.required_creepage_mm, pair_rule.basis
             ref = _spec_ref(basis)
-            if _positive(spec) and ref:
+            if pair_rule.spec_confirmed is True and _positive(spec) and ref:
                 return RuleRequirement(metric, spec, None, PROJECT_SPEC_VERIFIED, "RESOLVED",
                                        (), (), source_kind="PROJECT_SPEC", source_ref=ref)
-            if spec is not None:
+            notes.append(Diagnostic(SPEC_UNCONFIRMED, f"{metric} requires a confirmed value and basis"))
+            if spec is not None and not ref:
                 notes.append(Diagnostic("INVALID_SPEC_BASIS", f"missing or invalid {metric} sign-off"))
             if metric == "CLEARANCE":
                 raise ValueError("CLEARANCE requires a signed required_clearance_mm")
@@ -357,8 +363,8 @@ def resolve_pair_thresholds(pair_rule: PairRule, standard_cfg: Mapping,
         if not _usable(req):
             reason = f"{req.metric} {req.state} {req.verified_status}"
             for note in req.diagnostics:
-                if note.code in (RULE_UNVERIFIED, "INVALID_SPEC_BASIS", "INVALID_NATIVE_CREEPAGE"):
-                    reason += f" ({note.message})"
+                if note.code in (RULE_UNVERIFIED, SPEC_UNCONFIRMED, "INVALID_SPEC_BASIS", "INVALID_NATIVE_CREEPAGE"):
+                    reason += f" ({note.code} {note.message})"
                     break
             reasons.append(reason)
     return PairThresholds(creepage, clearance, groove, not reasons, tuple(reasons))

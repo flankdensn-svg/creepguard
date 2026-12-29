@@ -358,6 +358,7 @@ a = "net:L"
 b = "net:GND"
 insulation = "REINFORCED"
 basis = "SPEC-HV-001"
+spec_confirmed = true
 required_creepage_mm = 6.0
 required_clearance_mm = 4.0
 [standard]
@@ -365,6 +366,7 @@ pollution_degree = 2
 """, encoding="utf-8")
     cfg = load_creepguard_config(path)
     pair, = cfg.pairs
+    assert pair.spec_confirmed is True
     result = resolve_pair_thresholds(pair, cfg.standard)
     assert result.write_allowed is True and result.refusal_reasons == ()
     for req, mm in ((result.creepage, 6.0), (result.clearance, 4.0)):
@@ -389,8 +391,28 @@ pollution_degree = 2
     assert zero.required_mm == 6.0 and "NATIVE_CREEPAGE_ZERO" in codes(zero)
 
 
+def test_spec_confirmation_is_independent_of_its_reference():
+    pair = replace(PAIR, basis="SPEC-HV-001", required_creepage_mm=6.0, required_clearance_mm=4.0)
+    assert pair.spec_confirmed is False
+    signed = replace(pair, spec_confirmed=True)
+    assert resolve_pair_thresholds(signed, IEC).write_allowed
+    for candidate in (pair, replace(signed, basis="待确认"), replace(signed, basis="SPEC-TbD-1")):
+        result = resolve_pair_thresholds(candidate, IEC)
+        assert not result.write_allowed
+        for req in (result.creepage, result.clearance):
+            assert req.verified_status == RULE_UNVERIFIED and req.state == "UNMEASURED"
+            assert "SPEC_UNCONFIRMED" in codes(req)
+    separate = resolve_pair_thresholds(replace(signed, clearance_basis="签核 待定"), IEC)
+    assert separate.creepage.state == "RESOLVED" and not separate.write_allowed
+    assert "SPEC_UNCONFIRMED" in codes(separate.clearance)
+    for bad in (0, 1, "true", None):
+        with pytest.raises(ValueError, match="spec_confirmed"):
+            replace(pair, spec_confirmed=bad)
+
+
 def test_missing_or_unverified_thresholds_block_writing():
-    signed = replace(PAIR, basis="SPEC-HV-001", required_creepage_mm=6.0, required_clearance_mm=4.0)
+    signed = replace(PAIR, basis="SPEC-HV-001", spec_confirmed=True,
+                     required_creepage_mm=6.0, required_clearance_mm=4.0)
     no_air = replace(signed, required_clearance_mm=None)
     no_creep = replace(signed, required_creepage_mm=None)
     for pair, metric in ((no_air, "CLEARANCE"), (no_creep, "CREEPAGE")):
