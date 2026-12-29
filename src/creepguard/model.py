@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from shapely import affinity, make_valid, union_all
+from shapely import affinity, make_valid, prepare, union_all
 from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
@@ -188,6 +188,13 @@ def _path(path: list, filled: bool, *, mm: Callable[[float], float] = pcb_mm) ->
 
 _GEOMETRY_ERRORS = (ValueError, TypeError, IndexError, KeyError, AttributeError,
                     ArithmeticError, GEOSException)
+_POURED_TOL_MM = 0.01
+
+
+def _ownership_limit(region: BaseGeometry) -> BaseGeometry:
+    limit = region.buffer(_POURED_TOL_MM)
+    prepare(limit)
+    return limit
 
 
 def parse_pcb_path(path: list, diagnostics: list[Diagnostic], *, filled: bool = True,
@@ -528,6 +535,23 @@ class _BoardBuilder:
                 continue
             self._primitives(library, part)
 
+    def _pour_limit(self, row: LogRecord) -> BaseGeometry | None:
+        # Parse the parent in PCB mil, never in its child's cache units.
+        try:
+            rings = []
+            for path in _paths(row.data["path"]):
+                ring = parse_pcb_path(path, self.warnings, record=row)
+                if ring is None:
+                    return None  # parse_pcb_path already emitted a blocking diagnostic.
+                rings.append(ring.exterior)
+            region = Polygon(rings[0], rings[1:])
+            if not region.is_valid:
+                raise ValueError("invalid POUR contour or holes")
+            return _ownership_limit(region)
+        except _GEOMETRY_ERRORS as exc:
+            self.warnings.append(row.diagnostic("INVALID_PATH", f"POUR contour: {exc}"))
+            return None
+
     def _pours(self) -> None:
         pours = {}
         for row in self.doc.of_type("POUR"):
@@ -536,6 +560,9 @@ class _BoardBuilder:
                             data.get("path", []))
             pours[pour.source_id] = pour
             self.board.pours.append(pour)
+        outline = self.board.outline
+        board_limit = _ownership_limit(outline) if pours and outline is not None else None
+        limits = {}
         for row in self.doc.of_type("POURED"):
             key = row.key
             parent = key[1] if len(key) > 1 and key[0] == "POURED" else row.data.get("pourId")
@@ -548,6 +575,9 @@ class _BoardBuilder:
                 continue
             self.board.poured_ids.add(parent)
             pour = pours[parent]
+            if parent not in limits:
+                limits[parent] = self._pour_limit(self.doc.records[parent])
+            checks = (("POUR contour", limits[parent]), ("BOARD outline", board_limit))
             for item in fills:
                 try:
                     width = poured_mm(item.get("strokeWidth", 0))
@@ -560,6 +590,14 @@ class _BoardBuilder:
                             shape = shape.buffer(width / 2)
                         elif not fill:
                             raise ValueError("empty stroke")
+                        outside = [name for name, limit in checks
+                                   if limit is not None and not limit.covers(shape)]
+                        if outside:
+                            bounds = ", ".join(f"{v:.6f}" for v in shape.bounds)
+                            self.warnings.append(row.diagnostic(
+                                "POURED_OUT_OF_PARENT",
+                                f"parent POUR {parent!r}, outside {', '.join(outside)} "
+                                f"(tolerance {_POURED_TOL_MM} mm), POURED bounds_mm=({bounds})"))
                         self.board.copper.append(CopperFeature(
                             pour.layer_id, pour.net_name, shape, _exposure(item, pour.layer_id),
                             row.normalized_id, "POURED"))

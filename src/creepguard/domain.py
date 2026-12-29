@@ -227,10 +227,13 @@ class _Relations:
             self.shorts[a].add(b)
             self.shorts[b].add(a)
 
-    def barrier(self, ref: str, kind: str, groups: list[tuple[str, ...]], evidence: str) -> None:
+    def barrier(self, ref: str, kind: str, groups: list[tuple[str, ...]], evidence: str,
+                *, partial: bool = False) -> None:
         state = "COUPLED" if kind in ("TRANSFORMER", "X_CAP", "Y_CAP") else "DECLARED"
-        if len(groups) < 2 or not all(groups):
-            self.diagnostics.append(Diagnostic("PIN_GROUPS_UNRESOLVED", kind, ref))
+        if partial:
+            state = "UNMEASURED"
+        if partial or len(groups) < 2 or not all(groups):
+            self.diagnostics.append(Diagnostic("PIN_GROUPS_UNRESOLVED", f"{kind} {evidence}", ref))
         # A floating contact group must not hide a short on a different pole.
         for other in groups[1:]:
             if groups[0] and other:
@@ -255,6 +258,8 @@ class _Relations:
                 self.edges[index] = failure
                 failed.append(failure)
                 self.diagnostics.append(Diagnostic("BYPASS_SHORT", reason, edge.component_ref))
+        # Known terminals can prove a bypass, never a complete barrier on a partial symbol.
+        self.edges = [edge for edge in self.edges if edge.state != "UNMEASURED"]
         return failed
 
 
@@ -309,15 +314,37 @@ def _wire_nodes(page: SchematicIR, graph: _Relations) -> dict[tuple[float, float
     return attached
 
 
-def _device(part: SchPart) -> str:
-    ref = part.ref.upper()
-    values = [part.model, part.name, part.attributes.get("Value"),
-              part.attributes.get("DeviceName"), part.attributes.get("Resistance")]
-    tokens = " ".join(str(v).strip().upper() for v in values if v is not None)
-    if re.search(r"\b(?:PC817|EL817|TLP|MOC)", ref + " " + tokens):
-        return "OPTOCOUPLER"
-    if re.search(r"\b(?:ISO77|ISO15|ISO16|ADUM|SI86|UCC21)", ref + " " + tokens):
-        return "DIGITAL_ISOLATOR"
+_LEGACY_SIZES = (4, 6, 8, 10, 12, 14, 16, 18, 20)
+_PACKAGE_MODELS = (
+    (r"PC817|EL817|LTV-?817|TLP291|TLP521", "OPTOCOUPLER", (4,)),
+    (r"MOC3021|MOC3063", "OPTOCOUPLER", (6,)),
+    (r"ISO1540|ADuM1201|NSI8221", "DIGITAL_ISOLATOR", (8,)),
+    (r"ISO1640|ISO7721", "DIGITAL_ISOLATOR", (8, 16)),
+    (r"ISO7731|ISO7741|ADuM1401|CA-?IS3741", "DIGITAL_ISOLATOR", (16,)),
+    # Keep the existing DIGITAL_ISOLATOR edge type for isolated gate drivers.
+    (r"UCC21520|Si8233|NSI6602", "DIGITAL_ISOLATOR", (16,)),
+    (r"B0505S|B1205S|HLK-?PM01", "ISOLATED_POWER", (4,)),
+    # Preserve family recognition for parts without a more specific entry.
+    (r"(?:PC817|EL817|TLP|MOC)\d*", "OPTOCOUPLER", _LEGACY_SIZES),
+    (r"(?:ISO77|ISO15|ISO16|ADuM|SI86|UCC21)\d*", "DIGITAL_ISOLATOR", _LEGACY_SIZES),
+)
+_PACKAGE_KINDS = {kind for _, kind, _ in _PACKAGE_MODELS}
+
+
+def _device(part: SchPart) -> tuple[str, str, tuple[int, ...]]:
+    values = [part.model, part.name, part.attributes.get("Value"), part.attributes.get("DeviceName"),
+              part.attributes.get("Manufacturer Part"), part.attributes.get("Resistance")]
+    tokens = " ".join(str(v).strip() for v in values if v is not None)
+    identity = tokens + " " + part.ref
+    for pattern, kind, sizes in _PACKAGE_MODELS:
+        match = re.search(rf"(?<![A-Z0-9])(?:{pattern})(?!\d)[A-Z0-9-]*", identity, re.I)
+        if match:
+            return kind, match[0], sizes
+    kind = _other_device(part.ref.upper(), tokens.upper(), values)
+    return kind, part.model or part.name or part.ref, ()
+
+
+def _other_device(ref: str, tokens: str, values: list) -> str:
     if re.match(r"BR|MB|KBP|GBJ|DB", ref) or re.search(r"\b(?:MB\d|KBP|GBJ|DB\d|BRIDGE)", tokens):
         return "BRIDGE"
     if ref.startswith(("K", "RLY", "G5V", "SRD", "HF3")) or re.search(r"\b(?:G5V|SRD|HF3)", tokens):
@@ -340,17 +367,55 @@ def _device(part: SchPart) -> str:
     return ""
 
 
+def _package_groups(part: SchPart, sizes: tuple[int, ...],
+                    override: dict) -> tuple[list[list[int]], str, bool]:
+    """Group numbered terminals. Partial evidence is usable only to prove a short."""
+    pins = part.pins
+    if not pins or not all(re.fullmatch(r"[0-9]{1,3}", str(p.number)) for p in pins):
+        return [], "missing or non-numeric pin numbers", False
+    numbers = [int(p.number) for p in pins]
+    if min(numbers) < 1 or len(set(numbers)) != len(pins):
+        return [], "zero or duplicate pin numbers", False
+
+    package = re.search(r"(?:DIP|SOIC|SOP|SOW|SIP)[-_ ]?(\d+)", part.footprint, re.I)
+    size = int(override.get("pin_count", package[1] if package else len(pins)))
+    if size not in sizes or max(numbers) > size:
+        # Reduced symbols can explicitly identify the LED and transistor terminals.
+        # These labels support a short check only, never an inferred IC pinout.
+        if not package and "pin_count" not in override and sorted(numbers) == [1, 2, 3, 4]:
+            labels = {(p.name or "").strip().upper(): i for i, p in enumerate(pins)}
+            if labels.keys() == {"A", "K", "E", "C"}:
+                groups = [[labels["A"], labels["K"]], [labels["E"], labels["C"]]]
+                sides = [[numbers[i] for i in group] for group in groups]
+                return groups, f"partial symbol pins A,K {sides[0]} / E,C {sides[1]}", True
+        return [], f"incomplete or unsupported pin numbering, expected {sizes} pins", False
+
+    half = size // 2
+    groups = [[i for i, n in enumerate(numbers) if (n <= half) == left] for left in (True, False)]
+    basis = "configured pin_count" if "pin_count" in override else package[0] if package else "complete"
+    partial = len(pins) != size
+    evidence = f"{basis} package pins 1..{half} / {half+1}..{size}"
+    if partial:
+        evidence += f", incomplete pin list {sorted(numbers)}"
+    return groups, evidence, partial
+
+
 def _pin_groups(kind: str, part: SchPart, override: dict) -> tuple[list[list[int]], str]:
     """Return pin indices per physical group. Signal direction is irrelevant."""
     pins = part.pins
     if "pin_groups" in override:
         numbers = [set(map(str, group)) for group in override["pin_groups"]]
+        if kind in _PACKAGE_KINDS:
+            present = {str(p.number) for p in pins}
+            if (len(present) != len(pins) or any(not n.strip() for n in present)
+                    or set().union(*numbers) != present):
+                return [], "missing, duplicate or unmatched pin numbers for configured pin_groups"
         groups = [[i for i, p in enumerate(pins) if str(p.number) in group] for group in numbers]
         if sorted(i for group in groups for i in group) != list(range(len(pins))):
             raise ValueError("pin_groups must partition the component pins")
         if kind != "RELAY" and len(groups) != 2:
             raise ValueError("expected two physical sides")
-        return groups, "configured pin_groups"
+        return groups, f"configured pin_groups {override['pin_groups']}"
     if kind == "BRIDGE" and len(pins) == 4:
         ac, dc = [], []
         for i, pin in enumerate(pins):
@@ -384,33 +449,25 @@ def _pin_groups(kind: str, part: SchPart, override: dict) -> tuple[list[list[int
             else:
                 return [], ""
         return [primary, *others.values()], "winding/contact labels"
-    if kind in ("OPTOCOUPLER", "DIGITAL_ISOLATOR"):
-        # Dual-inline packages count pins along one side and back along the other.
-        # Partial pin lists need an unambiguous package size or explicit grouping.
-        if pins and all(str(p.number).isdecimal() for p in pins):
-            numbers = [int(p.number) for p in pins]
-            package = re.search(r"(?:DIP|SOIC|SOP)[-_ ]?(\d+)\b", part.footprint, re.I)
-            size = int(override.get("pin_count", package[1] if package else max(numbers)))
-            if (size in (4, 6, 8, 10, 12, 14, 16, 18, 20) and len(set(numbers)) == len(pins)
-                    and (len(pins) == size or package or "pin_count" in override)
-                    and all(1 <= n <= size for n in numbers)):
-                half = size // 2
-                return [[i for i, n in enumerate(numbers) if (n <= half) == left]
-                        for left in (True, False)], f"package pins 1..{half} / {half+1}..{size}"
     return [], ""
 
 
 def _add_part(part: SchPart, nodes: dict, graph: _Relations, override: dict) -> None:
     nets = [p.net_name or nodes.get(_point(p.x, p.y), "") for p in part.pins]
     graph.nets.update(n for n in nets if n)
-    kind = override.get("device_type", _device(part))
+    detected, model, sizes = _device(part)
+    kind = override.get("device_type", detected)
     if not kind:
         return
     if kind in ("FUSE", "INDUCTOR", "WIRE", "ZERO_OHM"):
         if len(nets) == 2 and all(nets):
             graph.link(nets[0], nets[1], kind)
         return
-    groups, evidence = _pin_groups(kind, part, override)
+    partial = False
+    if kind in _PACKAGE_KINDS and "pin_groups" not in override:
+        groups, evidence, partial = _package_groups(part, sizes or _LEGACY_SIZES, override)
+    else:
+        groups, evidence = _pin_groups(kind, part, override)
     sides = [tuple(dict.fromkeys(nets[i] for i in group if nets[i])) for group in groups]
     if kind == "BRIDGE":
         if len(sides) != 2 or not all(sides):
@@ -419,7 +476,7 @@ def _add_part(part: SchPart, nodes: dict, graph: _Relations, override: dict) -> 
         for ac in sides[0]:
             graph.rectify[ac].update(sides[1])
         return
-    graph.barrier(part.ref, kind, sides, evidence)
+    graph.barrier(part.ref, kind, sides, f"{model}, {evidence}", partial=partial)
 
 
 _HINTS = (

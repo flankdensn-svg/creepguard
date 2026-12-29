@@ -181,7 +181,7 @@ def _board_blocks(board: BoardIR, fab: FabProfile) -> set[str]:
     for note in board.diagnostics:
         if note.code.startswith(("INVALID_", "DEGENERATE_")) or note.code in (
             "MISSING_FOOTPRINT", "UNSUPPORTED_BEZIER", "ORPHAN_POURED", "UNKNOWN_VIA_SPAN",
-            "REPAIRED_POURED_PATH",
+            "REPAIRED_POURED_PATH", "POURED_OUT_OF_PARENT",
         ):
             codes.add(note.code)
     return codes
