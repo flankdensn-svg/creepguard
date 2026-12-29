@@ -338,14 +338,18 @@ def _receipt_source(project, receipt):
 
 def rollback(project, receipt_path):
     from .receipt import read_receipt
-    from .write import rollback_from_receipt
 
-    receipt = read_receipt(receipt_path)
-    source = _receipt_source(project, receipt)
-    restored = rollback_from_receipt(source, receipt_path)
+    return _rollback(project, receipt_path, expected_receipt=read_receipt(receipt_path))
+
+
+def _rollback(project, receipt_path, *, expected_receipt: Receipt):
+    from .write import _rollback_from_receipt
+
+    source = _receipt_source(project, expected_receipt)
+    restored = _rollback_from_receipt(source, receipt_path, expected_receipt=expected_receipt)
     if restored["status"] != "RESTORED":
         raise OperationError(restored["code"])
-    return result("UNMEASURED", exit_code=0, receiptId=receipt.run_id, **restored)
+    return result("UNMEASURED", exit_code=0, receiptId=expected_receipt.run_id, **restored)
 
 
 def _check_receipt(a: Assessment, receipt: Receipt):
@@ -613,7 +617,7 @@ def _report(args):
 
 
 def _fix(args):
-    from .receipt import write_receipt
+    from .receipt import _write_receipt
 
     if args.apply:
         _writable_project(args.project)
@@ -630,8 +634,8 @@ def _fix(args):
     if args.receipt:
         # M5 has already persisted its unique, rollback-capable receipt.
         try:
-            write_receipt(out, receipt)
-        except OSError as exc:
+            _write_receipt(out, receipt, exclusive=True)
+        except (OSError, ValueError, OverflowError, RecursionError) as exc:
             response.update(exit=2, codes=["RECEIPT_COPY_FAILED"], message=str(exc))
         else:
             response["receipt"] = str(out)

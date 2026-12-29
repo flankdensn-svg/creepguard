@@ -158,17 +158,13 @@ class MCPServer:
         return response
 
     def _rollback(self, p, ident):
-        from .receipt import read_receipt
-
         entry = self._receipts.get(ident)
         if not entry or p != entry[0]:
             raise cli.OperationError("INVALID_RECEIPT")
         receipt = entry[1]
         for path in (receipt.receipt_path, Path(receipt.source_path), Path(receipt.backup_path)):
             self._local(path)
-        if read_receipt(receipt.receipt_path) != receipt:
-            raise cli.OperationError("INVALID_RECEIPT")
-        restored = cli.rollback(p, receipt.receipt_path)
+        restored = cli._rollback(p, receipt.receipt_path, expected_receipt=receipt)
         del self._receipts[ident]
         return restored
 

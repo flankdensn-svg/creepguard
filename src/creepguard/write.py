@@ -22,7 +22,7 @@ from . import __version__
 from .fab import FabProfile
 from .log import Document, parse_log
 from .plan import KEEP_OUT, FixPlan, Slot, compute_plan_id, document_keep_outs
-from .receipt import Receipt, read_receipt, validate_receipt, write_receipt
+from .receipt import Receipt, _same_receipt, read_receipt, validate_receipt, write_receipt
 from .schema import KNOWN_OFFICIAL_SCHEMA_CONFLICT, run_official_validator, validate_slot_fill_record
 from .units import mm_to_pcb
 
@@ -102,6 +102,13 @@ def _staged(path: Path, data: bytes):
         yield tmp
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _replace_verified(tmp: Path, path: Path, digest: str) -> None:
+    """Check the staged bytes again after all potentially slow preconditions."""
+    if not _unchanged(tmp, digest):
+        raise WriteRefused("TEMP_VERIFY_FAILED")
+    os.replace(tmp, path)
 
 
 def _target(data: bytes, uuid: str) -> Document:
@@ -245,17 +252,14 @@ def _apply_fix_plan(epcb2_path: str | Path, plan: FixPlan, *, backup_dir: str | 
             official = [run_official_validator(line) for line in lines]
             receipt = _receipt(path, plan, backup, run, now, after, records, official)
             validate_receipt(receipt)
-            if not _unchanged(tmp, after):
-                raise WriteRefused("TEMP_VERIFY_FAILED")
             if not _unchanged(backup, plan.board_sha256):
                 raise WriteRefused(STALE_FILE)
-            # Validation can take seconds. Recheck project inputs under the PCB
-            # lock, keeping the source itself as the last check before replace.
+            # Validation can take seconds. Recheck the project under the PCB lock.
             if check_snapshot is not None:
                 check_snapshot()
             if not _unchanged(path, plan.board_sha256):
                 raise WriteRefused(STALE_FILE)
-            os.replace(tmp, path)
+            _replace_verified(tmp, path, after)
             try:
                 if not _unchanged(path, after):
                     raise WriteRefused(STALE_FILE)
@@ -265,16 +269,28 @@ def _apply_fix_plan(epcb2_path: str | Path, plan: FixPlan, *, backup_dir: str | 
                 # undo a third party's concurrent change, even on this path.
                 with _staged(path, original) as restore:
                     if _unchanged(path, after):
-                        os.replace(restore, path)
+                        _replace_verified(restore, path, plan.board_sha256)
                 raise
             return receipt
 
 
 def rollback_from_receipt(epcb2_path: str | Path, receipt_path: str | Path) -> dict:
+    return _rollback_from_receipt(epcb2_path, receipt_path, expected_receipt=None)
+
+
+def _rollback_from_receipt(epcb2_path: str | Path, receipt_path: str | Path, *,
+                           expected_receipt: Receipt | None) -> dict:
     path = Path(epcb2_path)
     stale = {"status": "REFUSED", "code": STALE_FILE}
     with _locked(path):
-        receipt = read_receipt(receipt_path)
+        try:
+            receipt = read_receipt(receipt_path)
+        except (OSError, ValueError, OverflowError, RecursionError) as exc:
+            if expected_receipt is None:
+                raise
+            raise WriteRefused("INVALID_RECEIPT") from exc
+        if expected_receipt is not None and not _same_receipt(receipt, expected_receipt):
+            raise WriteRefused("INVALID_RECEIPT")
         backup = Path(receipt.backup_path)
         if (path.resolve() != Path(receipt.source_path) or not _unchanged(path, receipt.after_sha256)
                 or not _unchanged(backup, receipt.before_sha256)):
@@ -286,7 +302,7 @@ def rollback_from_receipt(epcb2_path: str | Path, receipt_path: str | Path) -> d
         with _staged(path, original) as tmp:
             if not _unchanged(backup, receipt.before_sha256) or not _unchanged(path, receipt.after_sha256):
                 return stale
-            os.replace(tmp, path)
+            _replace_verified(tmp, path, receipt.before_sha256)
         if not _unchanged(path, receipt.before_sha256):
             raise WriteRefused("RESTORE_VERIFY_FAILED")
         return {"status": "RESTORED", "sha256": receipt.before_sha256}

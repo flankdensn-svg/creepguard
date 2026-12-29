@@ -78,7 +78,17 @@ def validate_receipt(receipt: Receipt) -> None:
     json.dumps(asdict(receipt), allow_nan=False)
 
 
+def _same_receipt(actual: Receipt, expected: Receipt) -> bool:
+    # Compare every JSON field, including distinctions such as false vs 0.
+    return (json.dumps(asdict(actual), sort_keys=True, allow_nan=False)
+            == json.dumps(asdict(expected), sort_keys=True, allow_nan=False))
+
+
 def write_receipt(path: str | Path, receipt: Receipt) -> None:
+    _write_receipt(path, receipt, exclusive=False)
+
+
+def _write_receipt(path: str | Path, receipt: Receipt, *, exclusive: bool) -> None:
     validate_receipt(receipt)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,8 +100,16 @@ def write_receipt(path: str | Path, receipt: Receipt) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        read_receipt(tmp)
-        os.replace(tmp, path)
+        if tmp.is_symlink() or not _same_receipt(read_receipt(tmp), receipt):
+            raise ValueError("receipt verification failed")
+        if exclusive:
+            # A competing creator must win even if it arrived after CLI preflight.
+            try:
+                os.link(tmp, path)
+            except (AttributeError, NotImplementedError) as exc:
+                raise OSError("exclusive receipt copy requires hard link support") from exc
+        else:
+            os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
