@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from . import __version__, units
@@ -77,12 +77,68 @@ def _command(args: list[str], runner) -> dict:
     if args == ["session", "list"]:
         valid = isinstance(value, list)
     elif args == ["doctor"] and isinstance(value, dict) and "connected" in value:
-        valid = value["connected"] is True and value.get("ok", True) is True
+        if value["connected"] is not True:
+            return _unmeasured("CLI_NOT_RUNNING")
+        valid = value.get("ok", True) is True
     else:
         valid = isinstance(value, dict) and value.get("ok") is True
     if not valid:
         return _unmeasured("CLI_BUSINESS_FAILED")
     return {"status": "PASS", "code": "OK", "value": value, "command": argv}
+
+
+def _fv_payload(data: dict) -> dict | None:
+    if not isinstance(data, dict):
+        return None
+    inner = data.get("value") if "summary" not in data and isinstance(data.get("value"), dict) else data
+    summary = inner.get("summary")
+    if not isinstance(summary, dict) or type(summary.get("error")) is not int or summary["error"] < 0:
+        return None
+    return inner
+
+
+def _fv_key(problem: dict) -> tuple:
+    return (
+        problem.get("code"),
+        problem.get("severity"),
+        problem.get("type"),
+        problem.get("id"),
+        problem.get("field"),
+        problem.get("message"),
+    )
+
+
+def diff_format_validate(before: dict, after: dict) -> dict:
+    """Compare two ``lceda-pro format validate`` results for newly added errors.
+
+    Legacy V2-to-V4 imports often carry pre-existing schema errors; track the
+    delta and multiset additions so newly introduced write-back defects stand out.
+    """
+    b = _fv_payload(before)
+    a = _fv_payload(after)
+    if b is None or a is None:
+        return {"before_errors": None, "after_errors": None, "added_errors": [],
+                "delta_errors": None, "regression": False, "complete": False}
+    before_errors = b["summary"]["error"]
+    after_errors = a["summary"]["error"]
+    b_probs = b.get("problems")
+    a_probs = a.get("problems")
+    added_errors: list[dict] = []
+    if isinstance(b_probs, list) and isinstance(a_probs, list):
+        remaining = Counter(_fv_key(p) for p in b_probs if isinstance(p, dict) and p.get("severity") == "error")
+        for p in a_probs:
+            if not isinstance(p, dict) or p.get("severity") != "error":
+                continue
+            k = _fv_key(p)
+            if remaining[k] > 0:
+                remaining[k] -= 1
+            else:
+                added_errors.append(p)
+    delta = after_errors - before_errors
+    regression = delta > 0 or bool(added_errors)
+    return {"before_errors": before_errors, "after_errors": after_errors,
+            "added_errors": added_errors, "delta_errors": delta,
+            "regression": regression, "complete": True}
 
 
 def probe_doctor(runner=None) -> dict:

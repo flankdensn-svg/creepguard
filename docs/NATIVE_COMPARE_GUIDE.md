@@ -36,6 +36,11 @@ $exe = ($probe | ConvertFrom-Json).checks.'lceda-pro'.command[0]
 & $exe doc api --class-name DMT_EditorControl --method-name waitForDocumentReady
 ```
 
+> **PowerShell 实测注意事项（`V4.1.148` 已核实）**：
+> - `lceda-pro.exe` 的 stdout 在 PowerShell 中不能直接用 `$x = & $exe ...` 捕获（会返回空），须通过管道 **`| Out-String`** 或 `subprocess.run` 捕获。
+> - 客户端窗口未启动时，`lceda-pro doctor` 返回 `ok: true, connected: false`，CreepGuard 会诚实标为 **`UNMEASURED / CLI_NOT_RUNNING`**（退出码 `2`）。
+> - `lceda-pro open --path <eprj3>` 返回会话 ID 后，前端约需 **1–3 秒**异步挂载工程树；脚本应先轮询 `getCurrentProjectInfo()` 并调用 `waitForReady` 确认 `getAllPcbsInfo()` 非空，再打开并激活目标 PCB。
+
 缺客户端时记录 `CLI_NOT_INSTALLED`、退出 `2`，保留已有几何结果。若使用非默认安装路径，可先把 `$env:LCEDA_PRO_BIN` 指向实际可执行文件，再重新探测。
 
 按任务给定的许可核查记录，逐一处理以下三个 [V2 隔离候选](../benchmarks/real_projects/MANIFEST.json)。仓库清单在候选项中只列出所有者与文件名。为每个原件附上实际来源、版本或提交号、许可依据与 SHA-256，确认当前文件适用该许可。缺证据时暂停该项。
@@ -120,8 +125,9 @@ $proof.added_records | ConvertTo-Json -Depth 50
 ```
 
 1. 重开同一副本并激活同一 PCB。逐槽对照记录 ID、层 12、轮廓、槽轴、宽度和位置，截图留档。复核前后规则快照，保留真实差异。重开若改写 PCB，先处理 `STALE_FILE`，禁止篡改回执。
-2. 由客户端输出制造文件到工程外独立目录。保存导出选项、单位、板框和钻孔或铣槽文件。在制造文件查看器中核对槽数量、位置、长度、宽度和加工层。仅有文件哈希不能证明槽已输出。
-3. 重新列会话，重开后 ID 可能改变。记录复验数据和制造文件哈希。
+2. 用官方校验器做 **写回前后增量对比**：`& $exe format validate --file <epcb2> | Out-String`。旧 V2 `.epro` 转存的 `.epcb2` 常自带存量旧字段校验错误（如缺失新版本字段）；须先记录修复前基线错误数，写回后通过 `native.diff_format_validate` 核对 `delta_errors == 0` 且 `added_errors == []`（零新增错误）。
+3. 由客户端输出制造文件到工程外独立目录。保存导出选项、单位、板框和钻孔或铣槽文件。在制造文件查看器中核对槽数量、位置、长度、宽度和加工层。仅有文件哈希不能证明槽已输出。
+4. 重新列会话，重开后 ID 可能改变。记录复验数据和制造文件哈希。
 
 ```powershell
 & $exe session list

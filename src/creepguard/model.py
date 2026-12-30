@@ -657,21 +657,111 @@ class _BoardBuilder:
     def build(self) -> BoardIR:
         outlines = [*self.doc.of_type("BOARD"),
                     *(row for row in self.doc.of_type("POLY") if _is_outline(row))]
-        for row in outlines:
-            try:
-                path = _paths(row.data["path"])[0]
-                shape = parse_pcb_path(path, self.warnings, record=row)
-                if isinstance(shape, Polygon):
-                    self.board.outline = shape
-                    break
-            except _GEOMETRY_ERRORS as exc:
-                self.warnings.append(row.diagnostic("INVALID_OUTLINE", str(exc)))
+        self.board.outline, cutouts = _assemble_outlines(outlines, self.warnings)
+        self.board.holes.extend(cutouts)
         if self.board.outline is None:
             self.warnings.append(Diagnostic("MISSING_OUTLINE", self.doc.doc_uuid))
         self._primitives(self.doc)
         self._components()
         self._pours()
         return self.board
+
+
+_OUTLINE_SNAP_MM = 0.01
+
+
+def _close_outline_ring(row: LogRecord, coords: list[XY],
+                        warnings: list[Diagnostic]) -> Polygon | None:
+    if len(coords) < 3:
+        return None
+    ring = list(coords)
+    if ring[0] != ring[-1]:
+        ring[-1] = ring[0]
+    if len(ring) < 4:
+        return None
+    try:
+        poly = Polygon(ring)
+        if poly.is_valid and poly.area > 0:
+            return poly
+        warnings.append(row.diagnostic("INVALID_OUTLINE", "empty or invalid outline ring"))
+    except _GEOMETRY_ERRORS as exc:
+        warnings.append(row.diagnostic("INVALID_OUTLINE", str(exc)))
+    return None
+
+
+def _assemble_outlines(outlines: list[LogRecord],
+                       warnings: list[Diagnostic]) -> tuple[Polygon | None, list[HoleFeature]]:
+    """Assemble closed BOARD_OUTLINE polygons from single or split POLY segments.
+
+    Segments are stitched only when endpoints meet within ``_OUTLINE_SNAP_MM``
+    (0.01 mm). Gaps larger than that are never bridged artificially.
+    """
+    closed_polys: list[tuple[LogRecord, Polygon]] = []
+    open_chains: list[tuple[LogRecord, list[XY]]] = []
+    for row in outlines:
+        try:
+            for path in _paths(row.data["path"]):
+                if path[0] in ("R", "CIRCLE"):
+                    shape = parse_pcb_path(path, warnings, filled=True, record=row)
+                    if isinstance(shape, Polygon) and shape.area > 0:
+                        closed_polys.append((row, shape))
+                    continue
+                geom = parse_pcb_path(path, warnings, filled=False, record=row)
+                if geom is None or geom.geom_type != "LineString":
+                    continue
+                coords = list(geom.coords)
+                if len(coords) < 2:
+                    continue
+                if len(coords) >= 3 and math.dist(coords[0], coords[-1]) <= _OUTLINE_SNAP_MM:
+                    poly = _close_outline_ring(row, coords, warnings)
+                    if poly is not None:
+                        closed_polys.append((row, poly))
+                else:
+                    open_chains.append((row, coords))
+        except _GEOMETRY_ERRORS as exc:
+            warnings.append(row.diagnostic("INVALID_OUTLINE", str(exc)))
+
+    unused = list(open_chains)
+    while unused:
+        seed_row, working = unused.pop(0)
+        working = list(working)
+        while True:
+            best = None
+            head, tail = working[0], working[-1]
+            for idx, (_, chain) in enumerate(unused):
+                start, end = chain[0], chain[-1]
+                for side, rev, dist in (
+                    ("tail", False, math.dist(tail, start)),
+                    ("tail", True, math.dist(tail, end)),
+                    ("head", False, math.dist(head, end)),
+                    ("head", True, math.dist(head, start)),
+                ):
+                    if dist <= _OUTLINE_SNAP_MM and (best is None or dist < best[0]):
+                        best = (dist, idx, side, rev)
+            if best is None:
+                break
+            _, idx, side, rev = best
+            _, seg = unused.pop(idx)
+            seg = list(reversed(seg)) if rev else list(seg)
+            if side == "tail":
+                working.extend(seg[1:])
+            else:
+                working = seg[:-1] + working
+        if len(working) >= 3 and math.dist(working[0], working[-1]) <= _OUTLINE_SNAP_MM:
+            poly = _close_outline_ring(seed_row, working, warnings)
+            if poly is not None:
+                closed_polys.append((seed_row, poly))
+
+    if not closed_polys:
+        return None, []
+    outer_idx = max(range(len(closed_polys)), key=lambda i: closed_polys[i][1].area)
+    outline = closed_polys[outer_idx][1]
+    cutouts = [
+        HoleFeature(poly, row.normalized_id, "BOARD_OUTLINE")
+        for i, (row, poly) in enumerate(closed_polys)
+        if i != outer_idx and outline.contains(poly)
+    ]
+    return outline, cutouts
 
 
 def _is_outline(row: LogRecord) -> bool:
