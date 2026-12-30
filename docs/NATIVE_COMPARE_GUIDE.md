@@ -2,7 +2,7 @@
 
 #嘉立创EDA AI生态热身赛
 
-**当前原生 DRC 为 `UNMEASURED`，合格真实隔离 `.eprj3` 为 0 / 3。** 以下是待执行清单。完成三板实机步骤并复核证据前，保持 `UNMEASURED` / **0 / 3**。探测成功、文件转存、离线几何通过、空差异都不能单独改变结论。
+**实机进展（2026-12-30，`JLCEDA Pro V4.1.148.7025a4ca`）**：3 块 GPL-3.0 V2 隔离候选已无损转存为原生 `.eprj3` 并完成 **3 / 3** 实机 `checkDetailed()` 对照与 `format.validate` 基线采集（E3 级，非 E4 物理打样）。三块真实板均因真实铜阻/间隙/缺缓存/缺闭合板框诚实拒改且原件未变，尚未在真实板上产生自动开槽写回与 Gerber 槽输出对照；同时三板原生 `RULE.CREEPAGE` 规则数为 `0`（`NATIVE_RULES_NOT_COMPARABLE`）。以下保留可复现的完整操作清单（离线缺客户端时仍保持 `UNMEASURED / CLI_NOT_INSTALLED`）。
 
 ## 1. 准备客户端与原件
 

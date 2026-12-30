@@ -10,7 +10,7 @@ CreepGuard 读取嘉立创 EDA 工程，分别检查**沿面爬电距离（Creep
 | --- | --- |
 | [REAL_OPENSOURCE (.epro2, PARSER_REGRESSION)](benchmarks/real_projects/MANIFEST.json) | 3 份真实开源归档仅作解析回归。M7 校验缓存大小和 SHA-256，I02–I03 核对有父记录的覆铜 |
 | [SYNTHETIC(E1/E2)](benchmarks/synthetic/) | 3 套合成隔离工程。继电器板在副本上完成开槽、复验、报告和回滚，反激与 PoE/BMS 两板按预期拒写 |
-| 实机原生 DRC 与 G4 | 既有探测记录为 **`UNMEASURED / CLI_NOT_INSTALLED`**。合格真实隔离 `.eprj3` 为 **0 / 3**，尚无同板实机和制造核验证据 |
+| 实机原生 DRC 与 G4 | **已在 `JLCEDA Pro V4.1.148` 实机完成 3 / 3 块真实 GPL-3.0 隔离 `.eprj3` 对照（E3 级，非 E4 物理打样）**。`XDS110_高速隔离版` `checkDetailed()` `passed / 0`，`IPT60R028G7半桥模块` `failed / 39`，`辅助电源(50W平板变压器)` `failed / 38`；三板均因真实铜阻/间隙/缺缓存/缺闭合板框诚实拒改且原件字节未变，原生 `RULE.CREEPAGE` 规则数为 `0`（`NATIVE_RULES_NOT_COMPARABLE`）。完整开槽写回与回滚闭环当前在 `SYNTHETIC(E1/E2)` `relay_220v_control` 验证 |
 
 测试总数详见最新 `pytest -q` 输出。合成板用于验证软件行为，不能据此认定实物符合安规或直接投产。
 

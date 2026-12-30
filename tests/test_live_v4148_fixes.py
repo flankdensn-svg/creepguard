@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from creepguard import model, native
+from creepguard import domain, model, native, reader
 from creepguard.log import parse_log
 
 
@@ -128,3 +128,78 @@ def test_diff_format_validate_baseline_and_regression():
     assert d_worse["delta_errors"] == 1
     assert len(d_worse["added_errors"]) == 1
     assert d_worse["regression"] is True
+
+
+def test_disabled_template_plane_layer_does_not_flag_unverified_plane():
+    board = _board([
+        ({"type": "LAYER", "ticket": 3, "id": '["LAYER",15]'},
+         {"layerType": "PLANE", "layerName": "Inner1", "use": False, "show": False}),
+        ({"type": "LAYER", "ticket": 4, "id": '["LAYER",16]'},
+         {"layerType": "PLANE", "layerName": "Inner2", "use": False, "show": False}),
+    ])
+    assert board.has_unverified_plane is False
+    assert "UNVERIFIED_PLANE" not in [d.code for d in board.diagnostics]
+
+
+def test_active_or_omitted_use_plane_layer_still_flags_unverified_plane():
+    for payload in (
+        {"layerType": "PLANE", "layerName": "Inner1", "use": True},
+        {"layerType": "PLANE", "layerName": "Inner1"},
+    ):
+        board = _board([({"type": "LAYER", "ticket": 3, "id": '["LAYER",15]'}, payload)])
+        assert board.has_unverified_plane is True
+        assert "UNVERIFIED_PLANE" in [d.code for d in board.diagnostics]
+    prim = _board([({"type": "PLANE", "ticket": 3, "id": "pl1"}, {"layerId": 15, "use": False})])
+    assert prim.has_unverified_plane is True
+    assert "UNVERIFIED_PLANE" in [d.code for d in prim.diagnostics]
+
+
+def test_eprj3_json_manifest_with_embedded_pipes_loads_without_damaged_line(tmp_path):
+    proj_dir = tmp_path / "real_like"
+    (proj_dir / "pcb").mkdir(parents=True)
+    proj = proj_dir / "real_like.eprj3"
+    proj.write_text(json.dumps({
+        "name": "XDS110_test",
+        "format": "folder",
+        "config": '{"type":"DOCHEAD","ticket":2}||{"docType":"BOARD","uuid":"b1"}|\n{"type":"META","ticket":1,"id":"META"}||{"title":"Board1"}|',
+    }, indent=2), encoding="utf-8")
+    (proj_dir / "pcb" / "PCB1.epcb2").write_text(
+        '{"type":"DOCHEAD"}||{"uuid":"pcb1","docType":"PCB","client":"c1","editVersion":"4.1.148"}|\n'
+        '{"type":"META","ticket":2,"id":"META"}||{"title":"PCB1","board":"b1"}|\n',
+        encoding="utf-8",
+    )
+    loaded = reader.load_project(proj)
+    assert loaded.metadata["name"] == "XDS110_test"
+    assert "DAMAGED_LINE" not in [d.code for d in loaded.diagnostics]
+
+
+def test_single_pin_k_mounting_hole_not_flagged_as_relay_while_4pin_k_is():
+    hole = model.SchPart("h1", "K1", "125 X 300", "", "fp1",
+                         [model.SchPin("1", "1", 0.0, 0.0, "")], {"DeviceName": "125 X 300"}, 0.0, 0.0)
+    relay = model.SchPart("k1", "K2", "Relay", "", "fp2",
+                          [model.SchPin(str(i), str(i), 0.0, 0.0, "") for i in range(1, 5)],
+                          {"DeviceName": "Relay"}, 0.0, 0.0)
+    sch = model.SchematicIR("s1", "P1", parts=[hole])
+    dm_hole = domain.build_domain_model(sch)
+    assert "PIN_GROUPS_UNRESOLVED" not in [d.code for d in dm_hole.diagnostics]
+    sch_relay = model.SchematicIR("s2", "P1", parts=[relay])
+    dm_relay = domain.build_domain_model(sch_relay)
+    assert "PIN_GROUPS_UNRESOLVED" in [d.code for d in dm_relay.diagnostics]
+
+
+def test_real_v4148_drc_diff_reads_mindistance_over_threshold_clearance():
+    # Exact shape observed from live JLCEDA Pro V4.1.148 pcb_Drc.checkDetailed().
+    before_item = {
+        "ruleName": "copperThickness1oz", "errorType": "Safe Spacing", "layerIds": [1],
+        "position": {"x": 1249.61575, "y": -698.522},
+        "obj1": "e278", "obj1Type": "Track", "obj2": "e17e15", "obj2Type": "SMD Pad",
+        "minDistance": 0.25, "clearance": 0.59843, "globalIndex": "err0",
+    }
+    worse_item = {**before_item, "minDistance": 0.05}
+    before = {"state": "failed", "totalCount": 1, "failedItems": 0, "violations": [before_item]}
+    after = {"state": "failed", "totalCount": 1, "failedItems": 0, "violations": [worse_item]}
+    diff = native.diff_drc_violations(before, after)
+    assert diff["complete"] is True
+    assert diff["regression"] is True
+    assert diff["status"] == "FAIL"
+    assert len(diff["worsened"]) == 1

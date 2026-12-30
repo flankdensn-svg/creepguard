@@ -58,7 +58,7 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 | --- | --- |
 | REAL_OPENSOURCE (.epro2, PARSER_REGRESSION) | 3 份真实开源归档，限缓存与解析回归 |
 | SYNTHETIC(E1/E2) | 3 套合成隔离工程的几何与事务行为，I09 压力板也属合成测试 |
-| 原生 DRC 与 G4 | 原生对照仍为 `UNMEASURED`，既有缺客户端记录为 `CLI_NOT_INSTALLED`。合格真实隔离 `.eprj3` 为 **0 / 3**。转存候选不计入 |
+| 原生 DRC 与 G4 | **已于 `JLCEDA Pro V4.1.148` 完成 3 / 3 真实 GPL-3.0 隔离 `.eprj3` 实机对照（E3 级，非 E4 物理打样）**；三板均诚实拒改且原件字节未变，原生 `RULE.CREEPAGE` 为 `0`（`NATIVE_RULES_NOT_COMPARABLE`）。无客户端环境仍保留 `UNMEASURED / CLI_NOT_INSTALLED` |
 
 - 退出码 0 表示本次目标成功，1 表示确定违例，2 表示未测，64 表示 CLI 参数错误。强制原生校验缺客户端时保留 CLI_NOT_INSTALLED、退出码 2 和已知几何 FAIL。严禁伪造实时 DRC 通过。
 - 分别报告 Creepage 沿面爬电距离和 Clearance 空中电气间隙。开槽可延长前者，同面导体的空气距离保持不变。原生规则格式含 `CREEPAGE`，客户端行为须以同板实测为据。

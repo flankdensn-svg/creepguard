@@ -163,8 +163,10 @@ def _fingerprint(item: dict) -> tuple:
 
 
 def _spacing(item: dict) -> float | None:
-    for key in ("clearance", "clearance_mil", "distance_mil", "distance", "actualDistance",
-                "actual_mil", "actual", "spacing_mil", "spacing"):
+    # Real JLCEDA Pro V4.1.148 checkDetailed() puts actual gap in minDistance
+    # and the rule threshold in clearance; always read measured keys first.
+    for key in ("minDistance", "actualDistance", "actual_mil", "actual", "distance_mil",
+                "distance", "spacing_mil", "spacing", "clearance_mil", "clearance"):
         if key in item:
             value = item[key]
             if type(value) in (int, float) and math.isfinite(value):

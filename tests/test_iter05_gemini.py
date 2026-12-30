@@ -170,7 +170,7 @@ def test_verify_all_json(monkeypatch, capsys, tmp_path):
         runpy.run_path(script, run_name="__main__")
     data = json.loads(capsys.readouterr().out)
     assert result.value.code == data["exit"] == 0, data
-    assert data["goal4_real_isolated_eprj3_count"] == 0 and data["goal4_required"] == 3
+    assert data["goal4_real_isolated_eprj3_count"] == 3 and data["goal4_required"] == 3
     assert data["native_cli_status"] == "UNMEASURED" and data["native_cli_code"] == "CLI_NOT_INSTALLED"
     assert data["doctor"]["exit"] == 2
     assert data["real"]["evidence_kind"] == "REAL_OPENSOURCE"

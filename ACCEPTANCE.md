@@ -2,7 +2,15 @@
 
 #嘉立创EDA AI生态热身赛
 
-**合成闭环已通过，G4 合格真实隔离 `.eprj3` 仍为 0 / 3。** 既有探测未找到 `lceda-pro`，实机原生 DRC 对照为 **`UNMEASURED / CLI_NOT_INSTALLED`**。合成板的几何结果只适用于给定的测试条件。
+**合成闭环已通过，G4 合格真实隔离 `.eprj3` 已在 `JLCEDA Pro V4.1.148` 完成 3 / 3 实机对照（E3 级：真实开源工程 + 真实客户端，非 E4 物理打样）。** 三块真实 GPL-3.0 工程（固定 commit `1e0df006834c15b9d7408d29e9a520b8d47c0362`，原件未入本 MIT 仓库）：
+
+| 真实 GPL-3.0 `.eprj3` 工程 | 隔离拓扑依据 | CreepGuard `fix --apply` | 字节未变 | `format.validate` 存量错误 | 实机 `V4.1.148 checkDetailed()` |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| `XDS110_高速隔离版.eprj3` (`PCB1`, `80.0×53.2 mm`) | 自动识别 `U43 CA-IS3741HW` + `U45 B0505S-1W` | 工况 A (`XDS_VCC↔EXT_3V3`, `air=6.382 mm`): `REFUSED` (`COPPER_HIT/KEEP_OUT/REPOUR_REQUIRED/WEB_FAIL/SEARCH_LIMIT`)；工况 B (`U45+U43` 完整带, `air=0.940 mm`): `REFUSED / CLEARANCE_FAIL` | 是 | `323` | `PASS` (`passed / 0`) |
+| `IPT60R028G7半桥模块.eprj3` (`PCB9`, `45.593×41.457 mm`) | `U1 2EDF7275K` + `U4 隔离迷你变压器` + `Q1/Q2 IPT60R028G7` | `REFUSED / MISSING_POURED_CACHE`（`+400V↔+12V` `air=1.461 mm`） | 是 | `137` | `FAIL` (`failed / 39`) |
+| `辅助电源.eprj3` (`50W功率平板变压器`) | `U4 50W 平面变压器` + `U6 EL1019` + `U2 1nF Y电容` | `REFUSED`（`MISSING_OUTLINE`, `MISSING_POURED_CACHE`；`+330V↔GND` `air=1.802 mm`） | 是 | `85` | `FAIL` (`failed / 38`) |
+
+诚实边界：三块密集真实板均未执行自动开槽写回与 Gerber 槽输出核验（原生 `RULE.CREEPAGE` 规则数均为 `0`，对照标 `NATIVE_RULES_NOT_COMPARABLE`）。完整开槽写回、37 档滑杆与回滚闭环在 `SYNTHETIC(E1/E2)` `relay_220v_control` 验证。离线环境缺少客户端时仍按 **`UNMEASURED / CLI_NOT_INSTALLED`** 处理。
 
 [离线总览脚本](benchmarks/verify_all.py) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md) · [三分钟演示分镜](docs/DEMO_SCRIPT.md) · [操作手册](skills/creepguard/SKILL.md)
 

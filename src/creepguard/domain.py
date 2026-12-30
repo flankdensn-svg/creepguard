@@ -340,14 +340,16 @@ def _device(part: SchPart) -> tuple[str, str, tuple[int, ...]]:
         match = re.search(rf"(?<![A-Z0-9])(?:{pattern})(?!\d)[A-Z0-9-]*", identity, re.I)
         if match:
             return kind, match[0], sizes
-    kind = _other_device(part.ref.upper(), tokens.upper(), values)
+    kind = _other_device(part.ref.upper(), tokens.upper(), values, len(part.pins))
     return kind, part.model or part.name or part.ref, ()
 
 
-def _other_device(ref: str, tokens: str, values: list) -> str:
+def _other_device(ref: str, tokens: str, values: list, pin_count: int = 0) -> str:
     if re.match(r"BR|MB|KBP|GBJ|DB", ref) or re.search(r"\b(?:MB\d|KBP|GBJ|DB\d|BRIDGE)", tokens):
         return "BRIDGE"
-    if ref.startswith(("K", "RLY", "G5V", "SRD", "HF3")) or re.search(r"\b(?:G5V|SRD|HF3)", tokens):
+    if (ref.startswith(("RLY", "G5V", "SRD", "HF3"))
+            or re.search(r"\b(?:RLY|RELAY|G5V|SRD|HF3)", tokens)
+            or (ref.startswith("K") and pin_count >= 3)):
         return "RELAY"
     if ref.startswith(("T", "EE")) or re.search(r"\b(?:EE\d|TRANSFORMER)", tokens):
         return "TRANSFORMER"

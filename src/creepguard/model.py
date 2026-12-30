@@ -357,6 +357,9 @@ def _stack(doc: Document, board: BoardIR) -> list[int]:
         data = row.data
         is_plane = (row.type in ("PLANE", "LAYER_FILL") or data.get("layerType") == "PLANE"
                     or data.get("fillStyle") == "PLANE")
+        if row.type == "LAYER" and data.get("use") is False:
+            # Unused template inner PLANE layers on a 2-layer board carry no copper.
+            is_plane = False
         try:
             layer = _layer_id(row)
             if row.type == "LAYER":

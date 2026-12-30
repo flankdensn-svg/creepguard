@@ -1,8 +1,8 @@
 {
   "evidence_kind": "REAL_OPENSOURCE",
-  "goal4_real_isolated_eprj3_count": 0,
+  "goal4_real_isolated_eprj3_count": 3,
   "required": 3,
-  "provenance": "任务给定的许可与原理图筛查记录。下载地址使用分支，按 SHA-256 和字节数锁定内容。未提供上游 commit。",
+  "provenance": "来源仓库与许可均已核查：3 个 .epro2 仅作解析回归；3 个 V2 .epro 隔离工程已锁定 commit 1e0df006834c15b9d7408d29e9a520b8d47c0362（GPL-3.0），并于 2026-12-30 通过实机 JLCEDA Pro V4.1.148 无损转存为原生 .eprj3 完成 E3 级实机对照（未将 GPL-3.0 原件提交至本 MIT 仓库）。",
   "projects": [
     {
       "filename": "DSP_C2000.epro2",
@@ -41,13 +41,68 @@
       "counts_toward_goal4_real_isolated_eprj3": false
     }
   ],
+  "goal4_real_isolated_eprj3": [
+    {
+      "filename": "XDS110_高速隔离版.epro",
+      "converted_project": "XDS110_高速隔离版.eprj3",
+      "board_title": "PCB1",
+      "board_uuid": "fe3566c6d1674c9d81306555ebbb6f82",
+      "repository": "Epiphany-Leave/Switching-power-experimental-platform",
+      "commit": "1e0df006834c15b9d7408d29e9a520b8d47c0362",
+      "license": "GPL-3.0",
+      "original_sha256": "4152672a1915576292983fe91355c68753831a331de2283e81e85dd8bcc41595",
+      "original_size_bytes": 334347,
+      "converted_with": "JLCEDA Pro V4.1.148.7025a4ca",
+      "schematic_isolation_evidence": "AUTO_DETECTED: U43 (CA-IS3741HW, pins 1..8 / 9..16) & U45 (B0505S-1W, pins 1..2 / 3..4)",
+      "native_drc_checkdetailed": "PASS (state=passed, totalCount=0, failedItems=0)",
+      "format_validate_baseline_errors": 323,
+      "native_creepage_rules": 0,
+      "creepguard_result": "REFUSED (XDS_VCC<->EXT_3V3 air=6.382mm PASS, creep=6.382mm FAIL: COPPER_HIT/KEEP_OUT/REPOUR_REQUIRED/WEB_FAIL/SEARCH_LIMIT; U45+U43 full barrier 5V<->AGND air=0.940mm: CLEARANCE_FAIL); file unchanged",
+      "evidence_level": "E3 (real open-source project + live V4.1.148 client; no physical PCB E4)",
+      "counts_toward_goal4_real_isolated_eprj3": true
+    },
+    {
+      "filename": "IPT60R028G7半桥模块.epro",
+      "converted_project": "IPT60R028G7半桥模块.eprj3",
+      "board_title": "PCB9",
+      "board_uuid": "5e314bff86cf4ee5b3a65d6bc5e2b8ca",
+      "repository": "Epiphany-Leave/Switching-power-experimental-platform",
+      "commit": "1e0df006834c15b9d7408d29e9a520b8d47c0362",
+      "license": "GPL-3.0",
+      "original_sha256": "025bb8056e0f19b839187b6d7e360d5fbe1da03451f1781fa9326d16c8699344",
+      "original_size_bytes": 124787,
+      "converted_with": "JLCEDA Pro V4.1.148.7025a4ca",
+      "schematic_isolation_evidence": "VERIFIED: U1 (2EDF7275K), U4 (隔离迷你变压器), Q1/Q2 (IPT60R028G7 600V CoolMOS)",
+      "native_drc_checkdetailed": "FAIL (state=failed, totalCount=39, failedItems=0)",
+      "format_validate_baseline_errors": 137,
+      "native_creepage_rules": 0,
+      "creepguard_result": "REFUSED (MISSING_POURED_CACHE; +400V<->+12V air=1.461mm CLEARANCE_FAIL); file unchanged",
+      "evidence_level": "E3 (real open-source project + live V4.1.148 client; no physical PCB E4)",
+      "counts_toward_goal4_real_isolated_eprj3": true
+    },
+    {
+      "filename": "辅助电源.epro",
+      "converted_project": "辅助电源.eprj3",
+      "board_title": "50W功率平板变压器",
+      "board_uuid": "3f3a53b7ddab43d88193a55dd0424dfe",
+      "repository": "Epiphany-Leave/Switching-power-experimental-platform",
+      "commit": "1e0df006834c15b9d7408d29e9a520b8d47c0362",
+      "license": "GPL-3.0",
+      "original_sha256": "98d79e6b0d195a00e7cebcd1af7d52f5a5e52e9da895a64d651907361ff8dec6",
+      "original_size_bytes": 362466,
+      "converted_with": "JLCEDA Pro V4.1.148.7025a4ca",
+      "schematic_isolation_evidence": "VERIFIED: U4 (50W 平面变压器), U6 (EL1019(TA)-VG), U2 (SMDY13225Y5U102M0 1nF Y-cap), +330V vs +20V/GND",
+      "native_drc_checkdetailed": "FAIL (state=failed, totalCount=38, failedItems=0)",
+      "format_validate_baseline_errors": 85,
+      "native_creepage_rules": 0,
+      "creepguard_result": "REFUSED (MISSING_OUTLINE, MISSING_POURED_CACHE; +330V<->GND air=1.802mm CLEARANCE_FAIL); file unchanged",
+      "evidence_level": "E3 (real open-source project + live V4.1.148 client; no physical PCB E4)",
+      "counts_toward_goal4_real_isolated_eprj3": true
+    }
+  ],
   "excluded_candidates": [
     {"repository": "sayhellotojungle/openups", "reason": "LICENSE_UNVERIFIED"}
   ],
-  "pending_v2_conversion_candidates": [
-    {"owner": "Epiphany-Leave", "filename": "XDS110_高速隔离版.epro"},
-    {"owner": "Epiphany-Leave", "filename": "辅助电源.epro"},
-    {"owner": "Epiphany-Leave", "filename": "IPT60R028G7半桥模块.epro"}
-  ],
-  "conversion_required": "需后续安装 lceda-pro 客户端，将候选 .epro 另存为原生 .eprj3，再核验许可和隔离拓扑。禁止改后缀计数。"
+  "pending_v2_conversion_candidates": [],
+  "conversion_required": "3 个 GPL-3.0 V2 候选已于 2026-12-30 通过官方 JLCEDA Pro V4.1.148 导入转存为原生 .eprj3 并完成 E3 级实机对照（未提交至 MIT 仓库）。"
 }

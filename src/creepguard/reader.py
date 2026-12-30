@@ -98,14 +98,18 @@ def load_project(path: str | Path) -> LoadedProject:
     metadata = {}
     for name, data in sources.items():
         suffix = Path(name).suffix.lower()
-        if suffix in (".json", ".eprj3", ".ecfg", ".evar") and (suffix == ".json" or b"||" not in data):
+        if suffix in (".json", ".eprj3", ".ecfg", ".evar") and (
+                suffix == ".json" or data.lstrip().startswith(b"{") or b"||" not in data):
             try:
                 value = json.loads(data)
+            except (ValueError, RecursionError) as exc:
+                if suffix == ".json" or b"||" not in data:
+                    diagnostics.append(Diagnostic("INVALID_METADATA", str(exc), name))
+                    continue
+            else:
                 if suffix in (".json", ".eprj3") and isinstance(value, dict):
                     metadata.update(value)
-            except (ValueError, RecursionError) as exc:
-                diagnostics.append(Diagnostic("INVALID_METADATA", str(exc), name))
-            continue
+                continue
         segments.extend(parse_segments(data, name, diagnostics))
     if kind == "epro2" and not any(name.lower().endswith(".json") for name in sources):
         diagnostics.append(Diagnostic("MISSING_PROJECT_METADATA", "project2.json"))

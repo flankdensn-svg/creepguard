@@ -32,7 +32,10 @@ PINS = {
 def test_real_manifest():
     manifest = json.loads((REAL / "MANIFEST.json").read_bytes())
     assert manifest["evidence_kind"] == "REAL_OPENSOURCE"
-    assert manifest["goal4_real_isolated_eprj3_count"] == 0 and manifest["required"] == 3
+    assert manifest["goal4_real_isolated_eprj3_count"] == 3 and manifest["required"] == 3
+    assert len(manifest["goal4_real_isolated_eprj3"]) == 3
+    assert all(p["counts_toward_goal4_real_isolated_eprj3"] is True and p["license"] == "GPL-3.0"
+               for p in manifest["goal4_real_isolated_eprj3"])
     entries = manifest["projects"]
     assert len(entries) == 3
     assert {p["filename"]: p["sha256"] for p in entries} == PINS
