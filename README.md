@@ -4,7 +4,7 @@
 
 CreepGuard 读取嘉立创 EDA 工程，分别检查**沿面爬电距离（Creepage）**和**空中电气间隙（Clearance）**。当空气间隙足够、沿面距离不足时，可预演开槽，在授权后写入工程副本，并用回执复验和回滚。空气路径可以跨过同面槽口，开槽无法补足过小的空气间隙。
 
-**评委入口**　[三分钟演示分镜](docs/DEMO_SCRIPT.md) · [离线验收脚本](benchmarks/verify_all.py) · [验收记录](ACCEPTANCE.md) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md)
+**评委入口**　[三分钟演示分镜](docs/DEMO_SCRIPT.md) · [离线验收脚本](benchmarks/verify_all.py) · [验收记录](ACCEPTANCE.md) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md) · [免安装交互展台](https://flankdensn-svg.github.io/creepguard/) · [社区实测台账](COMMUNITY.md)
 
 | 证据来源 | 已有证据与边界 |
 | --- | --- |
