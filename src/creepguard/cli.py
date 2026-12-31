@@ -391,6 +391,7 @@ def _finite(value):
 
 def preview(a: Assessment, plan: FixPlan | None):
     from .remediation import build_remediation
+    from .report import PACKAGE_BOUNDARY
 
     status = plan.status if plan else "REFUSED"
     reasons = list(plan.refusal_codes) if plan else a.blocks
@@ -400,6 +401,8 @@ def preview(a: Assessment, plan: FixPlan | None):
         state = "UNMEASURED"
     return result(state, reasons, status=status, geometry_before=a.geometry,
                   project_sha256=a.project.sha256, planId=plan.plan_id if plan else None,
+                  board_uuid=a.board.board_uuid, title=a.board.title, board_sha256=a.sha,
+                  display_findings=a.display_findings, units="um", package_boundary=PACKAGE_BOUNDARY,
                   diff=diff, refusal_codes=reasons, remediation=build_remediation(a, plan),
                   underbody_policy=a.underbody_policy, barrier_scope=a.barrier_scope)
 
@@ -792,6 +795,7 @@ def _report(args):
     native_code = "NOT_RUN" if native.find_lceda_pro() else native.CLI_NOT_INSTALLED
     html = _render_page(
         payload, title=a.board.title, status=a.geometry, evidence_kind=_evidence_kind(a),
+        board_uuid=a.board.board_uuid, candidate_slots=[asdict(s) for s in plan.slots] if plan else [],
         native_code=native_code, findings=a.display_findings, codes=codes,
         native_summary=native_summary, remediation=build_remediation(a, plan),
         underbody_policy=a.underbody_policy, barrier_scope=a.barrier_scope,
@@ -1004,16 +1008,17 @@ def _parser():
         ("verify", "复验几何结果和原生 DRC 证据"),
         ("rollback", "根据回执回滚修改"),
         ("report", "生成离线 HTML 报告"),
+        ("serve", "为单个 PCB 启动本机只读服务"),
         ("mcp", "启动 MCP 标准输入输出服务"),
     ):
         sub = commands.add_parser(name, help=description, description=description, allow_abbrev=False)
         if name not in ("doctor", "mcp"):
             sub.add_argument("project", type=Path)
-        if name in ("inspect", "fix", "verify", "report"):
+        if name in ("inspect", "fix", "verify", "report", "serve"):
             sub.add_argument("--config", type=Path)
         if name in ("inspect", "fix", "verify"):
             sub.add_argument("--format", choices=("json", "text"), default="json")
-        if name in ("inspect", "fix", "report"):
+        if name in ("inspect", "fix", "report", "serve"):
             sub.add_argument("--board")
         if name in ("fix", "verify", "rollback", "report"):
             sub.add_argument("--receipt", type=Path, required=name == "rollback")
@@ -1045,6 +1050,9 @@ def _parser():
             sub.add_argument("--native-manifest", type=Path, help="与当前板 UUID、SHA-256 绑定的原生 DRC 记录")
             sub.add_argument("--out", required=True, type=Path)
             sub.add_argument("--slot-index", type=int, default=0, help="槽序号，从 0 开始")
+        elif name == "serve":
+            sub.add_argument("--port", type=int, default=18765, help="仅监听 127.0.0.1，默认 18765")
+            sub.add_argument("--token", help="测试用固定令牌，默认每次启动随机生成")
         elif name == "mcp":
             sub.add_argument("--allow-root", type=Path, action="append")
     return parser
@@ -1057,6 +1065,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             reconfigure(encoding="utf-8", errors="replace")
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.command == "serve" and not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
     if args.command == "mcp":
         from .mcp import serve_stdio
 
@@ -1073,6 +1083,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     as_text = getattr(args, "format", None) == "text"
     assessment = plan = None
     try:
+        if args.command == "serve":
+            from .bridge import create_server, validate_token
+
+            if args.token is not None:
+                try:
+                    validate_token(args.token)
+                except ValueError as exc:
+                    parser.error(str(exc))
+            with create_server(args.project, config=args.config, board=args.board,
+                               port=args.port, token=args.token) as server:
+                print(json.dumps(dict(url=server.url, token=server.token,
+                                      board_uuid=server.board_uuid, read_only=True)), flush=True)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+            return 0
         if args.command == "doctor":
             response = doctor()
         elif args.command == "inspect":

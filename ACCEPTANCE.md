@@ -16,6 +16,29 @@
 
 测试总数详见最新 `pytest -q` 输出。下列历史批次、定向回归及脚本演练分别记录，不累加为全量测试数。
 
+## 1.1.0 · 核心 4 只读伴生扩展与本机服务
+
+在仓库根目录复现 [HTTP、打包与模拟宿主测试](tests/test_core4_eext_and_bridge.py)。扩展契约测试使用本机 Node.js，不安装依赖。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python scripts/build_eext.py
+node.exe --check extensions/creepguard-eext/dist/index.js
+pytest -q tests/test_core4_eext_and_bridge.py tests/test_cli_skeleton.py tests/test_cli_mcp_html.py
+python -m creepguard.cli serve benchmarks/synthetic/relay_220v_control
+```
+
+| 核对项 | 验收条件 |
+| --- | --- |
+| 连通性 | `creepguard serve` 默认监听 `127.0.0.1:18765`，单工程、单板。除 OPTIONS 外校验 `X-CreepGuard-Token`。缺失或错误返回 401，超过 64 KiB 返回 413。拒绝更换路径、写入路由和不支持的方法 |
+| 检查 | `GET /api/health` 只读且板号匹配。`POST /api/inspect` 给出 12 条测量记录，继电器板为 `FAIL / 1`。`POST /api/inspect-pair` 对 AC_L 与 GND 按 PD2 快检，空气区间覆盖 4200 µm，保留 `UNKNOWN_DOMAIN` 和 `PARTIAL_BARRIER_SCOPE`，禁止写入，退出 2 |
+| 预演 | `POST /api/plan-preview` 返回 `PLANNED`，当前板仍为 `FAIL`，候选槽宽 1.2 mm。工程目录前后逐文件比对，内容和文件集合一致 |
+| 安装包 | 重复打包字节一致。固定 ZIP 时间戳、正斜杠路径、128×128 PNG、四个菜单函数。Node VM 验证 µm 与 mm 分别换成 mil、颜色透明度 255、定位缩放、错板及无板号阻断 |
+
+**2026-12-31 本地复验**　定向 21 项通过，全量 416 项通过（原有 406 项和核心 4 新增 10 项），I06 仍为 `clearance 588 -> 12`。默认构建和 `--regen-logo` 重建均为 17,561 字节，SHA-256 为 `29583cc982ad9690804f6daadbad66c16492084698cc6fc2505359bfe6af7331`。无头 Chrome 用打包面板和模拟的 EDA 接口连接真实本机服务，完成跨域校验、选区快检与两次标记调用。合成工程逐文件比对一致。
+
+**客户端手工复核（本轮未运行）**　在嘉立创 EDA 专业版「扩展管理器」导入并启用 `dist/creepguard-companion-1.1.0.eext`。激活 PCB，从 CreepGuard 打开面板，导入同板 JSON 或填入启动行的地址与令牌。核对高亮双路径、候选槽、修复坐标、切板阻断和清除标记。结束时按 Ctrl+C 停止服务。Node 模拟宿主测试不计入实机 DRC 或真实板 E3 证据。
+
 ## 1.1.0 · 核心 6 制造文件反向验槽 (`verify --fab`)
 
 - 新增 [fab_verify.py](src/creepguard/fab_verify.py) 并接入 `verify --fab <gerber.zip|GKO|GM1>`（兼容无 `--receipt` 直接校验板内既有槽与配合 `--native-compare` 交叉校核 `manufacturing_hashes`/`manufacturing_slots_verified`）。

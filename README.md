@@ -46,6 +46,22 @@ creepguard --help
 
 报告从源码运行时优先读取 [仓库清单](benchmarks/real_projects/MANIFEST.json)。普通安装后在仓外运行时，报告通过 `importlib.resources` 读取随包发布的同一份清单。安装包不含原工程、缓存或基准脚本。`benchmarks/real_projects/fetch_real.py` 和 `benchmarks/verify_all.py` 均需在源码仓库根目录运行。
 
+## 在 PCB 画布上只读定位
+
+在仓库根目录运行 `python scripts/build_eext.py`，即可生成 [CreepGuard 伴生扩展](extensions/creepguard-eext/README.md)。打包只用 Python 标准库，有 Node.js 时自动检查脚本语法。在嘉立创 EDA 专业版「扩展管理器」中导入 `dist/creepguard-companion-1.1.0.eext` 并启用，激活目标 PCB，选择「CreepGuard → 打开隔离检查面板...」。
+
+- **离线导入**　选择 `inspect --out inspect.json`、`fix --dry-run` 的 UTF-8 JSON，或本地 HTML 报告导出的 `creepguard-evidence.json`。文件在面板内解析。缺少板 UUID 的旧报告可阅读，需重新导出才能打标。
+- **本地服务**　运行 `creepguard serve <project> [--config <toml>] [--board <UUID或标题>] [--port 18765]`。以下源码示例只读取合成继电器板。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python -m creepguard.cli serve benchmarks/synthetic/relay_220v_control
+```
+
+将启动行的 `url` 和 `token` 填入「本地只读服务」并连接校验。可运行整板检查、选中两网络实时快检或预演开槽。服务仅监听 `127.0.0.1`，默认每次启动更换令牌，按 Ctrl+C 关闭。请勿分享启动行。服务读取磁盘上的已保存内容，UUID 相同的副本也可能有不同几何。
+
+核对 PCB 后，从网络对列表高亮空气与爬电路径，或定位候选槽和修复项。UUID 不同或缺失会阻止打标。预演的 `PLANNED` 只描述方案，当前板状态见 `geometry_before`。扩展与服务均不改动工程、配置或图元，也不提供写入、应用或回滚接口。写回仍须独立使用 CLI `fix --apply` 或 MCP `confirm_write=true`。
+
 ## 免 TOML 快检与可执行修复清单
 
 `inspect --pair` 直接测量同一外层上的网络对，可重复指定。下面的命令可在源码仓库执行。

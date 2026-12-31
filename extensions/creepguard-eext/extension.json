@@ -1,0 +1,26 @@
+{
+  "name": "creepguard-companion",
+  "uuid": "5ff74aa6eddb42be7fa7f40643a7ca67",
+  "displayName": "CreepGuard 隔离距离与开槽定位",
+  "description": "只读伴生扩展：导入 CreepGuard 报告或连接本地只读服务，在 PCB 画布高亮空气/爬电双路径、预览候选槽并定位修复清单坐标。",
+  "version": "1.1.0",
+  "publisher": "flankdensn-svg",
+  "engines": {"eda": "^4.1.79"},
+  "license": "MIT",
+  "entry": "./dist/index",
+  "images": {"logo": "./images/logo.png"},
+  "headerMenus": {
+    "pcb": [
+      {
+        "id": "creepguard",
+        "title": "CreepGuard",
+        "menuItems": [
+          {"id": "cgPanel", "title": "打开隔离检查面板...", "registerFn": "openPanel"},
+          {"id": "cgPair", "title": "读取选中导体并生成快检命令", "registerFn": "inspectSelected"},
+          {"id": "cgClear", "title": "清除画布指示标记", "registerFn": "clearMarkers"},
+          {"id": "cgAbout", "title": "关于 CreepGuard", "registerFn": "about"}
+        ]
+      }
+    ]
+  }
+}

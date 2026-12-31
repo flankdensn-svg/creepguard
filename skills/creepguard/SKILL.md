@@ -26,6 +26,13 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 - 已回归版本的 `POURED.pourFill` 使用十倍尺度修正，真实缓存中有父记录的覆铜 **85/85** 对齐。孤立记录另计。越出父区或板框容差时以 `POURED_OUT_OF_PARENT` 拒写。
 - 带孔圆焊盘（含通孔）按解析外缘精确计算空气间隙，钻孔从沿面接触区扣除。继电器板规划中 Clearance 缓存减少了求解调用（**588→12**），只在铜形不变的本次规划内复用。核对 `detoured_slot_ids` 的实际绕槽归因，区分有效槽、实际绕行与窄槽桥接。
 
+## PCB 只读定位
+
+1. 在仓库根目录运行 `python scripts/build_eext.py`。在嘉立创 EDA 专业版「扩展管理器」导入并启用 `dist/creepguard-companion-1.1.0.eext`。激活目标 PCB，选择「CreepGuard → 打开隔离检查面板...」。
+2. 离线导入 `inspect`、`fix --dry-run` 的 JSON 或本地 HTML 导出的 `creepguard-evidence.json`。若需实时检查，运行 `creepguard serve P [--config C] [--board UUID] [--port 18765]`。服务仅绑定 `127.0.0.1`，将启动行中的 `url` 和 `token` 填入面板并连接校验。不要转发令牌或记录到报告中。结束后按 Ctrl+C 关闭。
+3. 核对当前板和报告 UUID，再检查保存版本。缺失或不一致时停止定位，请重新选择工程或导出报告。选中两网络的快检仅测距，保留 `UNKNOWN_DOMAIN`、`PARTIAL_BARRIER_SCOPE` 等限制。核对 `underbody_policy` 与封装本体爬电边界。
+4. 选择网络对高亮双路径，查看候选槽或定位修复清单坐标，最后清除标记。预演要同时报告 `geometry_before` 与方案状态。扩展和服务均无写回、应用、回滚接口，禁止把面板操作视为写回授权。
+
 ## 写回与复验
 
 **实机同板复验需嘉立创 EDA 专业版 `V4.1.93+`**。先核对客户端版本和接口。`V4.1.70+` 仅保证内置 CLI，`V4.1.79+` 提供工程和文档就绪接口，`V4.1.93+` 提供 `checkDetailed`。缺少所需接口时保留原生 `UNMEASURED`。

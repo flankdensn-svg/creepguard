@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CreepGuard 隔离检查</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:#152e39; background:#eef3f4; font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;
+       overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+header { position:sticky; top:0; z-index:1; padding:12px 18px; background:#102d38; color:white }
+.row,nav { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.grow { flex:1; min-width:120px }
+header strong { color:#7fe5ce; font-size:16px }
+#pcb { color:#d1e7ed; font-size:13px }
+#block { margin-top:8px; padding:8px 10px; background:#ffdfdf; color:#97152b; font-weight:bold; border-left:4px solid #df3c51 }
+main { max-width:1000px; margin:auto; padding:12px 16px 18px }
+section { margin:0 0 12px; padding:14px; background:white; border:1px solid #d9e4e8; border-radius:10px }
+nav { margin-bottom:10px; gap:4px }
+button,input,select { max-width:100%; min-width:0; padding:7px 10px; font:inherit; color:inherit;
+                      border:1px solid #b8cdd4; background:white; border-radius:6px }
+button { cursor:pointer; font-weight:600; color:#176053 }
+button:hover:enabled { border-color:#0b8275; background:#e2f7f3 }
+button:disabled { opacity:.48; cursor:default }
+button.primary,button[aria-pressed=true] { background:#006858; color:white; border-color:#006858 }
+button.primary:hover:enabled,button[aria-pressed=true]:hover { background:#07574b }
+nav button { border:0 }
+h2 { font-size:15px; margin:0 }
+p { margin:6px 0 0 }
+.muted,small { color:#526c78; font-size:13px }
+.actions { margin-top:10px }
+#notice { margin:0 2px 10px; color:#225563 }
+#notice.error { color:#ab2036 }
+#warnings { color:#865000; font-weight:600 }
+#metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:10px }
+#metrics div { padding:8px; background:#f2f6f8; border-radius:6px }
+#metrics b,#metrics small { display:block }
+.PASS { color:#007452 } .FAIL { color:#b22136 } .UNMEASURED { color:#945500 }
+#steps { padding-left:20px; margin:6px 0 0 }
+#steps:empty { display:none }
+details { margin-top:12px; padding-top:10px; border-top:1px solid #dce6ea; color:#435d68 }
+summary { cursor:pointer; font-weight:600 }
+@media(max-width:520px) { #metrics { grid-template-columns:1fr } main { padding:8px } .grow { flex-basis:100% } }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <div class="grow"><strong>CreepGuard · 只读</strong><div id="pcb">正在读取当前 PCB…</div></div>
+    <button id="refresh">刷新 PCB</button><button id="clear" disabled>清除画布标记</button>
+  </div>
+  <div id="block" role="alert" hidden></div>
+</header>
+<main>
+  <section>
+    <nav aria-label="选择报告来源">
+      <button id="offline" aria-pressed="true">离线 JSON 导入</button>
+      <button id="online" aria-pressed="false">本地只读服务</button>
+    </nav>
+    <div id="import">
+      <input type="file" id="file" accept=".json" aria-label="选择 CreepGuard JSON">
+      <p class="muted">支持 inspect、fix --dry-run 或 HTML 导出的 creepguard-evidence.json。文件只在本窗口解析。</p>
+    </div>
+    <div id="service" hidden>
+      <div class="row">
+        <input class="grow" type="url" id="url" aria-label="服务地址" value="http://127.0.0.1:18765" spellcheck="false">
+        <input class="grow" id="token" type="password" placeholder="Token" aria-label="Token" autocomplete="off">
+        <button id="health">连接校验</button>
+      </div>
+      <div class="row actions">
+        <button class="primary" id="inspect">运行只读检查</button>
+        <select id="pd" aria-label="快检污染等级">
+          <option value="">配置 / 默认 PD2</option><option>PD1</option><option>PD2</option><option>PD3</option>
+        </select>
+        <button id="quick">读取选中两导体并实时快检</button>
+        <button id="preview">预演开槽方案（只读）</button>
+      </div>
+      <p class="muted">仅连接本机 127.0.0.1。计算依据为保存到磁盘的 PCB，快检只发送网络名和污染等级。</p>
+    </div>
+  </section>
+  <p id="notice" role="status" aria-live="polite">导入报告或连接服务，核对 PCB 后即可定位。</p>
+  <section id="result" hidden>
+    <div class="row"><h2 class="grow" id="summary"></h2><small id="origin"></small></div>
+    <p id="warnings"></p>
+    <div id="paths">
+      <div class="row actions">
+        <select class="grow" id="pairs" aria-label="网络对列表"></select>
+        <select id="mode" aria-label="爬电路径"><option value="worst">最坏公差</option><option value="creep">名义值</option></select>
+        <button class="primary" id="highlight" disabled>高亮双路径</button>
+      </div>
+      <div id="metrics"></div>
+      <p class="muted" id="sources"></p>
+      <p class="muted">空气为蓝色。爬电按状态着色，红色为失败，绿色为通过，黄色为未测。区间与要求均为 mm。</p>
+    </div>
+    <p class="muted" id="empty">没有可显示的同层网络对，请核对规则和修复清单。</p>
+    <div class="row actions">
+      <select class="grow" id="slots" aria-label="候选槽列表"></select>
+      <button id="slot" disabled>预览候选槽</button>
+    </div>
+    <div class="row actions">
+      <select class="grow" id="items" aria-label="修复清单"></select>
+      <button id="locate" disabled>定位修复清单坐标</button>
+    </div>
+    <ol id="steps"></ol>
+    <details open>
+      <summary>隔离带与封装边界</summary>
+      <p id="coverage"></p><p id="policy"></p><p id="boundary"></p>
+    </details>
+  </section>
+</main>
+<script src="../index.js"></script>
+<script>
+(() => {
+    "use strict";
+    const $ = id => document.getElementById(id);
+    const { verifyBoardMatch, extractSelectedNets, buildPathMarkers, buildSlotMarkers,
+            buildRemediationMarkers } = edaEsbuildExportName.helpers;
+    const list = v => Array.isArray(v) ? v : [];
+    const mm = v => Number.isFinite(v) ? (v / 1000).toFixed(3) : "—";
+    const colors = { air: [36, 122, 246], PASS: [12, 166, 104], FAIL: [231, 54, 62],
+                     UNMEASURED: [239, 178, 12], slot: [153, 84, 221], item: [239, 102, 28] };
+    let active = null, report = null, findings = [], slots = [], items = [], busy = false;
+    function host() {
+        try { return window.eda || window.parent?.eda; } catch (_) { return undefined; }
+    }
+    function say(message, error = false) {
+        $("notice").textContent = message;
+        $("notice").className = error ? "error" : "";
+    }
+    function node(tag, text) {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        return el;
+    }
+    function options(id, values, label, fallback) {
+        const box = $(id);
+        box.replaceChildren();
+        if (!values.length) box.append(node("option", fallback));
+        values.forEach((v, i) => box.append(node("option", label(v, i))));
+        box.disabled = !values.length;
+    }
+    function current() { return findings[$("pairs").selectedIndex]; }
+    function remedy() { return items[$("items").selectedIndex]; }
+    function slot() { return slots[$("slots").selectedIndex]; }
+
+    function gate() {
+        const match = verifyBoardMatch(active, report);
+        const editor = host()?.dmt_EditorControl;
+        const disabled = busy || !match.ok || !editor?.generateIndicatorMarkers;
+        $("block").hidden = !report || match.ok;
+        $("block").textContent = match.ok ? "" : match.code + " · "
+            + (match.code === "BOARD_MISMATCH" ? "报告与当前 PCB 不同" : "缺少当前 PCB 或报告 UUID")
+            + "，禁止打标。报告 UUID 为 " + (report?.board_uuid || "未知");
+        $("clear").disabled = busy || !editor?.removeIndicatorMarkers;
+        $("quick").disabled = busy || !host()?.pcb_SelectControl?.getAllSelectedPrimitives;
+        const f = current();
+        $("highlight").disabled = disabled || !(list(f?.air?.pathU).length || list(f?.[$("mode").value]?.pathU).length);
+        $("slot").disabled = disabled || !buildSlotMarkers(slot()).length;
+        $("locate").disabled = disabled || !buildRemediationMarkers(remedy()).length;
+        return match;
+    }
+    async function refresh() {
+        active = null;
+        try { active = await host()?.dmt_Pcb?.getCurrentPcbInfo?.(); } catch (_) { /* fail closed */ }
+        $("pcb").textContent = active?.uuid ? (active.name || "当前 PCB") + " · " + active.uuid
+            : "未连接 PCB。普通浏览器可阅读报告，画布定位需在嘉立创 EDA 专业版中打开。";
+        return gate();
+    }
+
+    function showPair() {
+        const f = current(), box = $("metrics");
+        box.replaceChildren();
+        if (!f) return;
+        for (const [key, label] of [["air", "空气间隙"], ["creep", "名义爬电"], ["worst", "最坏爬电"]]) {
+            const m = f[key], state = m?.state || "UNMEASURED";
+            const cell = node("div", label + " · " + state);
+            if (["PASS", "FAIL", "UNMEASURED"].includes(state)) cell.className = state;
+            cell.append(node("b", "[" + mm(m?.L) + ", " + mm(m?.U) + "]"), node("small", "要求 " + mm(m?.req)));
+            box.append(cell);
+        }
+        const mode = $("mode").value;
+        $("sources").textContent = [f.source_a, f.source_b].filter(Boolean).join(" ↔ ")
+            + "　绕槽 " + (list(f.detours?.[mode]).join(", ") || "—")
+            + "　桥接 " + (list(f.bridges?.[mode]).join(", ") || "—");
+        gate();
+    }
+    function showSteps() {
+        $("steps").replaceChildren();
+        for (const step of list(remedy()?.steps)) $("steps").append(node("li", step));
+        gate();
+    }
+    function display(data, origin) {
+        if (!data || (data.units && data.units !== "um") ||
+                ![data.display_findings, data.findings, data.diff?.slots, data.remediation].some(Array.isArray)) {
+            throw new Error("无法识别报告。请导入 CreepGuard 检查、预演或证据 JSON。");
+        }
+        if (data.diff?.board_uuid && data.board_uuid && data.diff.board_uuid !== data.board_uuid) {
+            throw new Error("BOARD_MISMATCH · 预演与报告的板号冲突。");
+        }
+        report = data;
+        findings = list(data.display_findings ?? data.findings ?? data.diff?.findings).filter(f => f?.air);
+        slots = list(data.diff?.slots ?? data.candidate_slots).filter(s => buildSlotMarkers(s).length);
+        items = list(data.remediation).filter(Boolean);
+        $("origin").textContent = origin;
+        $("summary").textContent = (data.title || "PCB") + " · " + (data.status || "UNMEASURED")
+            + (data.geometry_before ? "（当前板 " + data.geometry_before + "，未写回）" : "");
+        const scope = data.barrier_scope || {};
+        const codes = new Set([...list(data.codes), scope.code, ...items.map(i => i.code)].filter(Boolean));
+        const warnings = [Array.from(codes).join(" · ")];
+        if (data.quick_pair || codes.has("UNKNOWN_DOMAIN")) {
+            warnings.push(data.quick_pair ? "快检未核验网络域与距离要求，不能据此判过。" : "有网络域未确认。");
+        }
+        if (codes.has("PARTIAL_BARRIER_SCOPE")) warnings.push(scope.warning || "局部网络对通过不代表完整隔离带通过。");
+        $("warnings").textContent = warnings.join(" ");
+        $("coverage").textContent = list(scope.uncovered_edges).map(e =>
+            e.component_ref + " 未覆盖 " + list(e.uncovered_pairs).length + " 对").join(" · ");
+        $("policy").textContent = "体下开槽 underbody_policy · " +
+            (Object.entries(data.underbody_policy || {}).map(([k, v]) => k + " " + v).join("，") || "报告未列出器件策略");
+        $("boundary").textContent = data.package_boundary || "开槽仅影响板面沿面路径。封装本体爬电距离与电气间隙须按器件手册单独核验。";
+        $("paths").hidden = !findings.length;
+        $("empty").hidden = !!findings.length;
+        options("pairs", findings, (f, i) => (i + 1) + " · " + list(f.air.pair).join(" ↔ ")
+            + " · L" + f.layer + " · " + f.state, "暂无网络对");
+        options("slots", slots, (s, i) => "候选槽 " + (i + 1) + " · 宽 " + s.width_mm.toFixed(3) + " mm", "报告未提供候选槽");
+        options("items", items, i => i.code + " · " + i.summary, "暂无修复项");
+        showPair();
+        showSteps();
+        $("result").hidden = false;
+        say("报告 UUID · " + (data.board_uuid || "缺失，请重新导出。"));
+    }
+
+    async function request(route, body) {
+        const url = $("url").value.trim().replace(/\/$/, "");
+        const token = $("token").value.trim();
+        const address = /^http:\/\/127\.0\.0\.1:([0-9]{1,5})$/.exec(url);
+        if (!address || Number(address[1]) < 1 || Number(address[1]) > 65535) {
+            throw new Error("请输入 http://127.0.0.1:端口，禁止向其他地址发送 Token。");
+        }
+        if (!token) throw new Error("请输入本次启动时显示的 Token。");
+        const response = await fetch(url + "/api/" + route, {
+            method: body ? "POST" : "GET", cache: "no-store", credentials: "omit", redirect: "error",
+            referrerPolicy: "no-referrer", headers: { "X-CreepGuard-Token": token, "Content-Type": "application/json" },
+            body: body ? JSON.stringify(body) : undefined
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error === "UNAUTHORIZED" ? "Token 无效，请核对启动行。" : data.error || "请求失败");
+        if (data.read_only !== true) throw new Error("服务未声明只读，已拒绝结果。");
+        return data;
+    }
+
+    async function draw(groups) {
+        let drawn = 0;
+        for (const [markers, rgb, width] of groups) {
+            if (!markers.length) continue;
+            // Re-read the active UUID even between the two asynchronous calls.
+            const match = await refresh();
+            if (!match.ok) throw new Error(match.code + " · 已停止定位，请核对 PCB。");
+            const editor = host()?.dmt_EditorControl;
+            if (!editor?.generateIndicatorMarkers) throw new Error("当前环境缺少画布标记接口。");
+            const [r, g, b] = rgb;
+            const ok = await editor.generateIndicatorMarkers(markers, { r, g, b, alpha: 255 }, width, true, active.tabId);
+            if (ok === false) throw new Error("标记失败，请激活目标 PCB。");
+            drawn++;
+        }
+        if (!drawn) throw new Error("没有可定位的有效坐标。");
+        say(drawn === groups.length ? "已定位。标记仅在当前画布上显示。" : "仅定位了有有效坐标的路径。");
+    }
+
+    function reset() {
+        report = null;
+        findings = []; items = []; slots = [];
+        $("result").hidden = true;
+        gate();
+    }
+    function task(action) {
+        return async () => {
+            if (busy) return;
+            busy = true;
+            const inputs = document.querySelectorAll("input, nav button, #service button, #refresh");
+            inputs.forEach(el => { el.disabled = true; });
+            gate();
+            say("正在读取…");
+            try { await action(); }
+            catch (err) { say(err.message || "操作失败，请检查服务与 PCB 状态。", true); }
+            finally {
+                inputs.forEach(el => { el.disabled = false; });
+                busy = false;
+                gate();
+            }
+        };
+    }
+    function switchMode(online) {
+        $("offline").setAttribute("aria-pressed", String(!online));
+        $("online").setAttribute("aria-pressed", String(online));
+        $("import").hidden = online;
+        $("service").hidden = !online;
+        if (!online) $("token").value = "";
+        reset();
+        say(online ? "请填入 creepguard serve 启动行中的地址与 Token。" : "请选择本地 JSON 报告。");
+    }
+    $("offline").onclick = () => switchMode(false);
+    $("online").onclick = () => switchMode(true);
+    $("refresh").onclick = task(async () => { await refresh(); say("已刷新 PCB 身份。"); });
+    $("file").onchange = task(async () => {
+        const file = $("file").files[0];
+        $("file").value = "";
+        reset();
+        await refresh();
+        if (file) display(JSON.parse((await file.text()).replace(/^\uFEFF/, "")), file.name);
+        else say("未选择文件。");
+    });
+    $("health").onclick = task(async () => {
+        reset();
+        report = await request("health");
+        await refresh();
+        say("已连接 · " + report.version + " · " + report.title + " · " + report.board_uuid + " · 只读");
+    });
+    async function run(route, body) {
+        reset();
+        const data = await request(route, body);
+        await refresh();
+        display(data, "本机只读服务");
+    }
+    $("inspect").onclick = task(() => run("inspect", {}));
+    $("preview").onclick = task(() => run("plan-preview", {}));
+    $("url").oninput = $("token").oninput = () => {
+        reset();
+        say("地址或令牌已更新，请重新连接校验。");
+    };
+    $("quick").onclick = task(async () => {
+        reset();
+        report = await request("health");
+        if (!(await refresh()).ok) throw new Error("请激活服务对应的 PCB 后再读取选区。");
+        const nets = extractSelectedNets(await host().pcb_SelectControl.getAllSelectedPrimitives());
+        if (!(await refresh()).ok) throw new Error("PCB 已切换，快检已取消。");
+        if (nets.length !== 2) throw new Error("请选择两个不同网络的导体。");
+        await run("inspect-pair", { net_a: nets[0], net_b: nets[1], pd: $("pd").value || null });
+    });
+    $("pairs").onchange = $("mode").onchange = showPair;
+    $("items").onchange = showSteps;
+    $("slots").onchange = gate;
+    $("highlight").onclick = task(() => {
+        const f = current(), m = f?.[$("mode").value];
+        const rgb = m?.state === "PASS" ? colors.PASS : m?.state === "FAIL" ? colors.FAIL : colors.UNMEASURED;
+        return draw([[buildPathMarkers(f?.air?.pathU), colors.air, 5], [buildPathMarkers(m?.pathU), rgb, 2]]);
+    });
+    $("slot").onclick = task(() => draw([[buildSlotMarkers(slot()), colors.slot, 2]]));
+    $("locate").onclick = task(() => draw([[buildRemediationMarkers(remedy()), colors.item, 3]]));
+    $("clear").onclick = task(async () => {
+        if (await host().dmt_EditorControl.removeIndicatorMarkers() === false) throw new Error("请先激活目标画布。");
+        say("已清除当前画布的指示标记。");
+    });
+    refresh();
+})();
+</script>
+</body>
+</html>

@@ -109,6 +109,10 @@ def _cli_report(work: Path, project: Path, *, receipt: Path | None = None,
 
     # A published example has no meaningful machine timing or local client probe.
     meta.update(elapsed=None, native="NOT_RUN", native_badge="原生 DRC · UNMEASURED / NOT_RUN")
+    # Keep public demos view-only. A visitor's copy can share the fixture UUID
+    # while having different geometry (notably the relay before the cut).
+    meta.pop("board_uuid", None)
+    meta.pop("candidate_slots", None)
     local = str(project).replace("'", "''")
 
     def portable(command):
