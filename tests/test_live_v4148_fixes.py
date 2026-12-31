@@ -203,3 +203,38 @@ def test_real_v4148_drc_diff_reads_mindistance_over_threshold_clearance():
     assert diff["regression"] is True
     assert diff["status"] == "FAIL"
     assert len(diff["worsened"]) == 1
+
+
+def test_isolation_component_under_body_corridor_open_while_regular_component_protected():
+    from shapely.geometry import box
+
+    from creepguard import fab as fab_mod, plan as plan_mod, rules
+
+    def make_board(ref: str):
+        board = model.BoardIR(
+            "pcb_iso", "PCB1", 10, 0,
+            outline=box(-15, -15, 15, 15),
+        )
+        board.components.append(model.PcbComponent("c1", ref, "fp", 1, 0.0, 0.0, 0.0, {}))
+        # Two rows of SMD pads 7.0 mm apart (gap x in [-3.5, +3.5]) with copper-free center.
+        board.copper.append(model.CopperFeature(1, "PRI", box(-5.5, -1.0, -3.5, 1.0), "EXPOSED", "p1", "PAD", ref))
+        board.copper.append(model.CopperFeature(1, "SEC", box(3.5, -1.0, 5.5, 1.0), "EXPOSED", "p2", "PAD", ref))
+        return board
+
+    thresholds = rules.resolve_pair_thresholds(
+        domain.PairRule("net:PRI", "net:SEC", "BASIC", 60.0, required_creepage_mm=8.0,
+                        required_clearance_mm=4.0, spec_confirmed=True, basis="TEST"),
+        {"pollution_degree": 2},
+    )
+    target = plan_mod.PairTarget("PRI", "SEC", thresholds, layer_id=1)
+    fp = fab_mod.FabProfile(slot_width_tol_mm=0.2)
+
+    p_iso = plan_mod.plan_fix(make_board("U43"), target, board_sha256="a" * 64,
+                              fab=fp, isolation_refs=("U43",))
+    assert p_iso.status == "PLANNED", p_iso.refusal_codes
+    assert len(p_iso.slots) >= 1
+
+    p_reg = plan_mod.plan_fix(make_board("U99"), target, board_sha256="a" * 64,
+                              fab=fp, isolation_refs=("U43",))
+    assert p_reg.status == "REFUSED"
+    assert "KEEP_OUT" in p_reg.refusal_codes

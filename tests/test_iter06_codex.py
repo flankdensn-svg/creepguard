@@ -178,12 +178,14 @@ def test_relay_clearance_once_per_target(monkeypatch, capsys):
     calls.clear()
     monkeypatch.setattr(plan, "_measure", _uncached_batch)
     reference = a.plan()
-    assert len(calls) == 456
+    # Priority 1 added max(0.5, span) candidate length in plan._candidates(),
+    # raising the uncached reference count from 456 to 588 while cached stays 12.
+    assert len(calls) == 588
     assert actual.plan_id == reference.plan_id
     assert actual.alternatives == reference.alternatives
     assert actual == reference  # Both modes, all contacts, paths and counterfactuals.
     with capsys.disabled():
-        print("I06 relay", actual.plan_id, "clearance 456 -> 12")
+        print("I06 relay", actual.plan_id, "clearance 588 -> 12")
 
 
 @pytest.mark.parametrize("changed", ["creepguard.toml", "sch/main/1.esch2"])

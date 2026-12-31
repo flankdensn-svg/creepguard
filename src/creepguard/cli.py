@@ -110,6 +110,7 @@ class Assessment:
     blocks: list[str]
     geometry: str
     codes: list[str]
+    isolation_refs: tuple[str, ...] = ()
     display_findings: list[dict] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def inspection(self):
@@ -124,7 +125,8 @@ class Assessment:
         if self.blocks:
             return None
         return plan_fix(self.board, self.targets, board_sha256=self.sha,
-                        fab=self.fab, document=self.doc)
+                        fab=self.fab, document=self.doc,
+                        isolation_refs=self.isolation_refs)
 
     def check_snapshot(self):
         from .reader import _local_sources, _tree_hash
@@ -275,9 +277,10 @@ def assess(project, config=None, board=None) -> Assessment:
         states.append("UNMEASURED")
     if domains.bypass_shorts:
         states.append("FAIL")
+    iso_refs = tuple(sorted({e.component_ref for e in domains.edges if e.component_ref}))
     assessment = Assessment(loaded, pcb, doc, source, loaded.source_hashes[name], cfg_path,
                             cfg_sha, fab, targets, findings, list(dict.fromkeys(blocks)),
-                            _state(states), list(dict.fromkeys(codes)))
+                            _state(states), list(dict.fromkeys(codes)), iso_refs)
     # Keep presentation fields out of inspect/verify JSON, rule snapshots and plan IDs.
     # Match by target order: multiple operating states can share a pair and layer.
     assessment.display_findings = [

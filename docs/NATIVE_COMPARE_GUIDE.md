@@ -2,7 +2,7 @@
 
 #嘉立创EDA AI生态热身赛
 
-**实机进展（2026-12-30，`JLCEDA Pro V4.1.148.7025a4ca`）**：3 块 GPL-3.0 V2 隔离候选已无损转存为原生 `.eprj3` 并完成 **3 / 3** 实机 `checkDetailed()` 对照与 `format.validate` 基线采集（E3 级，非 E4 物理打样）。三块真实板均因真实铜阻/间隙/缺缓存/缺闭合板框诚实拒改且原件未变，尚未在真实板上产生自动开槽写回与 Gerber 槽输出对照；同时三板原生 `RULE.CREEPAGE` 规则数为 `0`（`NATIVE_RULES_NOT_COMPARABLE`）。以下保留可复现的完整操作清单（离线缺客户端时仍保持 `UNMEASURED / CLI_NOT_INSTALLED`）。
+**实机进展（2026-12-31，`JLCEDA Pro V4.1.148.7025a4ca`）**：3 块 GPL-3.0 V2 隔离候选已无损转存为原生 `.eprj3` 并完成 **3 / 3** 实机 `checkDetailed()` 对照（E3 级，非 E4 物理打样）。其中 **`XDS110_高速隔离版.eprj3`（工况 A：`XDS_VCC↔EXT_3V3`）已跑通完整自动开槽写回 → 重开保留（`layer12Count=1`）→ `format.validate` `323→323 delta=0` → `checkDetailed()` 零回归 → `Gerber_BoardOutlineLayer.GKO` 精确验槽（`1.60000 mm`）→ 逐字节回滚**；其余工况与两板诚实拒改且原件未变。三板原生 `RULE.CREEPAGE` 规则数为 `0`（`NATIVE_RULES_NOT_COMPARABLE`）。以下保留可复现的完整操作清单（离线缺客户端时仍保持 `UNMEASURED / CLI_NOT_INSTALLED`）。
 
 ## 1. 准备客户端与原件
 

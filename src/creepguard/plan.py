@@ -230,7 +230,7 @@ class _Obstacles:
     """Keep exact capsule distances for all limits, even at rounded tips."""
 
     def __init__(self, board: BoardIR, fab: FabProfile, keep_outs: Iterable[BaseGeometry],
-                 existing: Iterable[SlotInput] = ()):
+                 existing: Iterable[SlotInput] = (), isolation_refs: Iterable[str] = ()):
         self.fab = fab
         self.outline = board.outline
         # Index axes by radius so a slot near a disk cannot slip through a chord.
@@ -245,13 +245,18 @@ class _Obstacles:
         self.round_slots = {s.slot_id: s for s in existing if isinstance(s.geom, LineString)}
         self.blocked_by = defaultdict(set)
         self.blocks = _board_blocks(board, fab)
+        iso_refs = frozenset(isolation_refs)
         protected = list(keep_outs)
         parts = defaultdict(list)
         for part in board.components:
-            parts[part.ref].append(Point(part.x, part.y))
+            if part.ref not in iso_refs:
+                parts[part.ref].append(Point(part.x, part.y))
         for feature in (*board.copper, *board.holes):
             if feature.component_ref:
-                parts[feature.component_ref].append(feature.geom)
+                if feature.component_ref in iso_refs:
+                    protected.append(feature.geom)
+                else:
+                    parts[feature.component_ref].append(feature.geom)
         protected.extend(union_all(shapes).convex_hull for shapes in parts.values())
         self.protected = STRtree(protected)
         pours = []
@@ -455,7 +460,7 @@ def _candidates(pair: _Pair, path: tuple[XY, ...], widths: tuple[float, ...]) ->
         span = max(abs(v) * (g.bounds[2] - g.bounds[0]) +
                    abs(u) * (g.bounds[3] - g.bounds[1]) for g in shapes)
         reach = math.sqrt(max(0.0, req**2 - d**2))
-        lengths = dict.fromkeys((max(0.5, span + reach), req, max(0.5, req / 2), 1.0))
+        lengths = dict.fromkeys((max(0.5, span + reach), max(0.5, span), req, max(0.5, req / 2), 1.0))
         variants = [(0, 0, 0), (0.25, 0, 0), (-0.25, 0, 0), (0, 0, 15), (0, 0, -15)]
         if abs(offset) > 1e-6:
             variants.insert(1, (0, offset, 0))
@@ -494,7 +499,7 @@ def _check_native_creepage(board: BoardIR, target: PairTarget, notes: list[Diagn
 
 def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, board_sha256: str,
              fab: FabProfile = FabProfile(), keep_outs: Iterable[BaseGeometry] = (),
-             document: Document | None = None) -> FixPlan:
+             document: Document | None = None, isolation_refs: Iterable[str] = ()) -> FixPlan:
     """Return a preview or a validated plan, never modify the board or the source."""
     targets = (targets,) if isinstance(targets, PairTarget) else tuple(targets)
     rules = {"fab": asdict(fab), "targets": [
@@ -569,7 +574,7 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
         except ValueError:
             return result("REFUSED", [KEEP_OUT])
     existing = _existing_cuts(board, fab, document)
-    obstacles = _Obstacles(board, fab, keep_outs, existing)
+    obstacles = _Obstacles(board, fab, keep_outs, existing, isolation_refs)
     if obstacles.blocks:
         return result("REFUSED", sorted(obstacles.blocks))
     before = _measure(board, pairs, existing, fab, ())

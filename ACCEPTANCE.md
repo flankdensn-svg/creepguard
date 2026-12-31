@@ -2,15 +2,15 @@
 
 #嘉立创EDA AI生态热身赛
 
-**合成闭环已通过，G4 合格真实隔离 `.eprj3` 已在 `JLCEDA Pro V4.1.148` 完成 3 / 3 实机对照（E3 级：真实开源工程 + 真实客户端，非 E4 物理打样）。** 三块真实 GPL-3.0 工程（固定 commit `1e0df006834c15b9d7408d29e9a520b8d47c0362`，原件未入本 MIT 仓库）：
+**合成闭环与真实板 `XDS110_高速隔离版` 实机开槽闭环均已通过，G4 合格真实隔离 `.eprj3` 已在 `JLCEDA Pro V4.1.148` 完成 3 / 3 实机对照（E3 级：真实开源工程 + 真实客户端 + 真实 Gerber，非 E4 物理打样）。** 三块真实 GPL-3.0 工程（固定 commit `1e0df006834c15b9d7408d29e9a520b8d47c0362`，原件未入本 MIT 仓库）：
 
-| 真实 GPL-3.0 `.eprj3` 工程 | 隔离拓扑依据 | CreepGuard `fix --apply` | 字节未变 | `format.validate` 存量错误 | 实机 `V4.1.148 checkDetailed()` |
+| 真实 GPL-3.0 `.eprj3` 工程 | 隔离拓扑依据 | CreepGuard `fix --apply` | 字节/回滚 | `format.validate` 增量 | 实机 `V4.1.148 checkDetailed()` |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| `XDS110_高速隔离版.eprj3` (`PCB1`, `80.0×53.2 mm`) | 自动识别 `U43 CA-IS3741HW` + `U45 B0505S-1W` | 工况 A (`XDS_VCC↔EXT_3V3`, `air=6.382 mm`): `REFUSED` (`COPPER_HIT/KEEP_OUT/REPOUR_REQUIRED/WEB_FAIL/SEARCH_LIMIT`)；工况 B (`U45+U43` 完整带, `air=0.940 mm`): `REFUSED / CLEARANCE_FAIL` | 是 | `323` | `PASS` (`passed / 0`) |
-| `IPT60R028G7半桥模块.eprj3` (`PCB9`, `45.593×41.457 mm`) | `U1 2EDF7275K` + `U4 隔离迷你变压器` + `Q1/Q2 IPT60R028G7` | `REFUSED / MISSING_POURED_CACHE`（`+400V↔+12V` `air=1.461 mm`） | 是 | `137` | `FAIL` (`failed / 39`) |
-| `辅助电源.eprj3` (`50W功率平板变压器`) | `U4 50W 平面变压器` + `U6 EL1019` + `U2 1nF Y电容` | `REFUSED`（`MISSING_OUTLINE`, `MISSING_POURED_CACHE`；`+330V↔GND` `air=1.802 mm`） | 是 | `85` | `FAIL` (`failed / 38`) |
+| `XDS110_高速隔离版.eprj3` (`PCB1`, `80.0×53.2 mm`) | 自动识别 `U43 CA-IS3741HW` + `U42 CA-IS3742HW` + `U45 B0505S-1W` | **工况 A（可修闭环，`XDS_VCC↔EXT_3V3`）**：自动综合 `1.600 mm` 槽 `(57.366,-16.680)→(57.366,15.288) mm`（铜边裕量 `+0.939 mm`）；`L1` 沿面 `6.382→8.312~8.319 mm`（名义）/ `8.174~8.180 mm`（最坏 `1.4 mm`）`PASS`，空气保持 `6.382 mm PASS`；`APPLIED` + 重开保留（`layer12Count=1, id=1d5d0a8d3051a023`）+ **`Gerber_BoardOutlineLayer.GKO`（`da2a000e...`）精确含 `1.60000 mm` 铣槽** + `xds110_report.html` (`185,681 B`)<br>**工况 B（拒改反例，`U45+U43` 完整带）**：`5V↔AGND` `air=0.940 mm` → `REFUSED / CLEARANCE_FAIL` | 工况 A 回滚 **`RESTORED`**（逐字节 `ebaf9328...`）；工况 B 原件未变 | `323→323`（**`delta=0`**，`added=[]`） | `PASS`（重开前后均 `passed/0`，`drc_diff` 零回归） |
+| `IPT60R028G7半桥模块.eprj3` (`PCB9`, `45.593×41.457 mm`) | `U1 2EDF7275K` + `U4 隔离迷你变压器` + `Q1/Q2 IPT60R028G7` | `REFUSED / MISSING_POURED_CACHE`（`+400V↔+12V` `air=1.461 mm`） | 原件未变 | 基线 `137` | `FAIL` (`failed / 39`) |
+| `辅助电源.eprj3` (`50W功率平板变压器`) | `U4 50W 平面变压器` + `U6 EL1019` + `U2 1nF Y电容` | `REFUSED`（`MISSING_OUTLINE`, `MISSING_POURED_CACHE`；`+330V↔GND` `air=1.802 mm`） | 原件未变 | 基线 `85` | `FAIL` (`failed / 38`) |
 
-诚实边界：三块密集真实板均未执行自动开槽写回与 Gerber 槽输出核验（原生 `RULE.CREEPAGE` 规则数均为 `0`，对照标 `NATIVE_RULES_NOT_COMPARABLE`）。完整开槽写回、37 档滑杆与回滚闭环在 `SYNTHETIC(E1/E2)` `relay_220v_control` 验证。离线环境缺少客户端时仍按 **`UNMEASURED / CLI_NOT_INSTALLED`** 处理。
+诚实边界：三块原始真实板均未配置原生 `RULE.CREEPAGE`（规则数均为 `0`，同规对照保持 `NATIVE_RULES_NOT_COMPARABLE`）；`IPT60R` 与 `辅助电源` 因原板缺失铺铜缓存或闭合板框诚实拒改。目前证据等级为 **E3**（真实开源工程 + 真实 `V4.1.148` 客户端 + 真实 `Gerber_BoardOutlineLayer.GKO`），**非 E4 物理打样耐压实板**。离线缺少客户端时仍按 **`UNMEASURED / CLI_NOT_INSTALLED`** 处理。
 
 [离线总览脚本](benchmarks/verify_all.py) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md) · [三分钟演示分镜](docs/DEMO_SCRIPT.md) · [操作手册](skills/creepguard/SKILL.md)
 
@@ -23,7 +23,7 @@
 | G1 工程与规则读取 | 3 份 `.epro2` 离线校验与覆铜解析回归。3 套合成 `.eprj3` 读取原理图、封装、焊盘网络和隔离关系。继电器板从 `RULE_SELECTOR` 关联 `RULE.CREEPAGE` | 合成解析与单位断言通过。真实归档不计入隔离板实测 |
 | G2 双距独立判定 | 继电器板 12 个跨域网络对，反激板 2 对，PoE 板 1 对。分别检查空气、名义沿面和最坏沿面 | E1/E2 目标断言通过，含窄槽桥接与仅空气不足 |
 | G3 修复、拒改与回滚 | 预演不写盘，写回后重读槽、核对回执及备份，复算后逐字节回滚。两套反例均拒写 | E1/E2 闭环通过 |
-| G4 复验与交付 | 37 档 HTML 数据、缺客户端的严格复验返回码已测。合格真实隔离 `.eprj3` 尚缺 3 套，原生同板对照和制造文件未测 | **未达标** |
+| G4 复验与交付 | 37 档 HTML 数据与严格复验返回码已测；**3 / 3 真实 GPL-3.0 隔离 `.eprj3` 已完成 `JLCEDA Pro V4.1.148` 实机对照**，其中 `XDS110_高速隔离版` 已打通自动开槽→重开保留→`format.validate` 零新增→`checkDetailed` 零回归→真实 `GKO` Gerber 验槽→逐字节回滚闭环；三板原生 `RULE.CREEPAGE` 为 `0`（`NATIVE_RULES_NOT_COMPARABLE`），非 E4 实物打样 | **E3 已达标（原生规则不可比 / 非 E4）** |
 
 **G4 实机同板复验需嘉立创 EDA 专业版 `V4.1.93+`**。`V4.1.70+` 仅保证内置 CLI，`V4.1.79+` 提供工程和文档就绪接口，`V4.1.93+` 提供 `checkDetailed`。验收时须核对版本、接口和同板证据，单独的客户端探测结果不能计入实测。
 

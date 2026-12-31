@@ -53,12 +53,12 @@
       "original_sha256": "4152672a1915576292983fe91355c68753831a331de2283e81e85dd8bcc41595",
       "original_size_bytes": 334347,
       "converted_with": "JLCEDA Pro V4.1.148.7025a4ca",
-      "schematic_isolation_evidence": "AUTO_DETECTED: U43 (CA-IS3741HW, pins 1..8 / 9..16) & U45 (B0505S-1W, pins 1..2 / 3..4)",
-      "native_drc_checkdetailed": "PASS (state=passed, totalCount=0, failedItems=0)",
+      "schematic_isolation_evidence": "AUTO_DETECTED: U43 (CA-IS3741HW, pins 1..8 / 9..16), U42 (CA-IS3742HW, pins 1..8 / 9..16) & U45 (B0505S-1W, pins 1..2 / 3..4)",
+      "native_drc_checkdetailed": "PASS before & after reopen (state=passed, totalCount=0, failedItems=0; drc_diff regression=false)",
       "format_validate_baseline_errors": 323,
       "native_creepage_rules": 0,
-      "creepguard_result": "REFUSED (XDS_VCC<->EXT_3V3 air=6.382mm PASS, creep=6.382mm FAIL: COPPER_HIT/KEEP_OUT/REPOUR_REQUIRED/WEB_FAIL/SEARCH_LIMIT; U45+U43 full barrier 5V<->AGND air=0.940mm: CLEARANCE_FAIL); file unchanged",
-      "evidence_level": "E3 (real open-source project + live V4.1.148 client; no physical PCB E4)",
+      "creepguard_result": "Case A (XDS_VCC<->EXT_3V3): APPLIED slot (57.366,-16.680)->(57.366,15.288)mm w=1.600mm (copper_margin=+0.939mm), L1 creep 6.382->8.312~8.319mm nominal / 8.174~8.180mm worst PASS, air=6.382mm PASS, format.validate 323->323 delta=0, reopen layer12Count=1 id=1d5d0a8d3051a023, Gerber_BoardOutlineLayer.GKO (sha256 da2a000e7219a4e8a2edeea9ff3a41276e4a423d9e1543d45dd9fd188c47aa4c) exact 1.60000mm slot verified, HTML report 185681B, byte-exact RESTORED rollback (ebaf9328...); Case B (U45+U43 full barrier 5V<->AGND air=0.940mm): REFUSED/CLEARANCE_FAIL file unchanged",
+      "evidence_level": "E3 (real open-source project + live V4.1.148 client + exported Gerber GKO; no physical PCB E4)",
       "counts_toward_goal4_real_isolated_eprj3": true
     },
     {
