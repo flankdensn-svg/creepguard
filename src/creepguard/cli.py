@@ -258,14 +258,15 @@ def _barrier_scope(board, domains, targets):
     return scope
 
 
-def _measure(board, targets, doc, fab, codes):
+def _measure(board, targets, doc, fab, codes, *, cuts=None):
     from .air import _attribute_clearance, _net_copper, compute_clearance
     from .creep import measure_pair_both_distances
     from .plan import _existing_cuts
     from .report import _metric
     from .rules import trace_pair_thresholds
 
-    cuts = _existing_cuts(board, fab, doc)
+    if cuts is None:
+        cuts = _existing_cuts(board, fab, doc)
     findings, details = [], []
     for t in targets:
         req = t.thresholds
@@ -524,14 +525,15 @@ def _native_project_path(project: LoadedProject) -> str | None:
 
 
 def verify(project, config=None, before=None, *, require_native_drc=False,
-           native_compare=False, manifest=None, receipt=None, session_id=None):
+           native_compare=False, manifest=None, receipt=None, session_id=None, fab=None):
     response, _ = _verify(project, config, before, require_native_drc=require_native_drc,
                           native_compare=native_compare, manifest=manifest, receipt=receipt,
-                          session_id=session_id)
+                          session_id=session_id, fab=fab)
     return response
 
 
-def _verify(project, config, before, *, require_native_drc, native_compare, manifest, receipt, session_id):
+def _verify(project, config, before, *, require_native_drc, native_compare, manifest, receipt,
+            session_id, fab=None):
     from .receipt import read_receipt
 
     proof = read_receipt(receipt) if receipt else None
@@ -548,6 +550,19 @@ def _verify(project, config, before, *, require_native_drc, native_compare, mani
         expected["before_sha256"] = old_hash
     if any(key in evidence and evidence[key] != value for key, value in expected.items()):
         raise OperationError("MANIFEST_MISMATCH")
+    fab_result = None
+    if fab is not None:
+        from .fab_verify import verify_fab_slots
+
+        fab_result = verify_fab_slots(a, fab, receipt=proof)
+        if native_compare:
+            hashes = {k: fab_result[k] for k in ("gko_sha256", "fab_sha256") if fab_result[k]}
+            if hashes:
+                evidence.setdefault("manufacturing_hashes", hashes)
+            if fab_result["status"] == "FAIL":
+                evidence["manufacturing_slots_verified"] = False
+            elif fab_result["status"] == "PASS":
+                evidence.setdefault("manufacturing_slots_verified", True)
     if items is None and native_compare:
         items = evidence.get("before_items")
     after_items = evidence.get("after_items")
@@ -595,9 +610,14 @@ def _verify(project, config, before, *, require_native_drc, native_compare, mani
                 status = _state([status, diff["drc"]["status"]])
         else:
             diff["drc"] = {"status": "UNMEASURED", "code": "DRC_INCOMPLETE"}
+    extra = {}
+    if fab_result is not None:
+        extra["fab"] = fab_result
+        reasons.extend(fab_result["codes"])
+        status = _state([status, fab_result["status"]])
     return result(a.geometry, [*a.codes, *reasons], status=status, exit_code=_EXIT[status],
                   geometry_status=a.geometry, native_status=drc["status"], drc=drc, diff=diff,
-                  comparison=comparison, board_uuid=a.board.board_uuid), a
+                  comparison=comparison, board_uuid=a.board.board_uuid, **extra), a
 
 
 def _slider(a, plan, proof, index, existing):
@@ -901,6 +921,32 @@ def _fix_lines(a, plan):
                    f"至少移动 {shift.min_shift_mm:.3f} mm")
 
 
+def _fab_lines(fab):
+    yield f"制造验槽 fab={fab['status']}  GKO={fab['gko_file'] or '—'}"
+    yield f"  输入 SHA-256={fab['fab_sha256'] or '—'}  GKO SHA-256={fab['gko_sha256'] or '—'}"
+    if "message" in fab:
+        yield f"  {fab['message']}"
+    if "origin_offset_mm" in fab:
+        dx, dy = fab["origin_offset_mm"]
+        yield (f"  原点偏移=({dx:+.5f}, {dy:+.5f}) mm  "
+               f"板框 Hausdorff={fab['outline_hausdorff_mm']:.5f} mm  "
+               f"面积差={fab['outline_relative_area_diff']:.3%}")
+    for row in fab["matches"]:
+        yield (f"  {row['status']}  {row['slot_id']}  槽宽差={row['width_delta_mm']:+.5f} mm  "
+               f"轴长差={row['length_delta_mm']:+.5f} mm  "
+               f"轴线 Hausdorff={row['axis_hausdorff_mm']:.5f} mm  {row['source']}")
+    if fab["missing_slots"]:
+        yield "  缺槽=" + ", ".join(fab["missing_slots"])
+    if "plated_slot_count" in fab:
+        scope = f"{len(fab['drill_files'])} 个 DRL" if fab["drill_files"] else "无 DRL，未核验镀层"
+        yield f"  金属化槽冲突={len(fab['plated_conflicts'])}  ({scope})"
+    rows = fab["fab_findings"]
+    yield f"  制造槽双距复算={_state(f['state'] for f in rows)}  {len(rows)} 个目标"
+    for row in rows:
+        distances = "  ".join(f"{label}={_interval(row[k])}" for k, label in _DISTANCES)
+        yield f"  {row['state']}  L{row['layer']}  {' ↔ '.join(row['air']['pair'])}  {distances} mm"
+
+
 def _format_text(response, command, assessment=None, plan=None):
     lines = []
     status = response["status"]
@@ -912,6 +958,8 @@ def _format_text(response, command, assessment=None, plan=None):
     if "geometry_before" in response:
         status += f"  geometry_before={response['geometry_before']}"
     lines.append(status + "  " + " ".join(response["codes"]))
+    if "fab" in response:
+        lines.extend(_fab_lines(response["fab"]))
     if assessment is not None and command == "fix":
         lines.extend(_fix_lines(assessment, plan))
     if assessment is not None:
@@ -984,6 +1032,8 @@ def _parser():
             sub.add_argument("--out-dir", type=Path, help="写回时存放备份和回执")
         elif name == "verify":
             sub.add_argument("--before", type=Path)
+            sub.add_argument("--fab", type=Path,
+                             help="生产包 (.zip) 或边框层 (.GKO/.GM1)，反向核验隔离槽几何并重算爬电距离")
             sub.add_argument("--session", help="原生 DRC 目标会话 ID，需已打开并激活目标 PCB")
             sub.add_argument("--require-native-drc", action="store_true",
                              help="实机同板复验需嘉立创 EDA 专业版 V4.1.93+。"
@@ -1035,7 +1085,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             response, assessment = _verify(
                 args.project, args.config, args.before, receipt=args.receipt,
                 require_native_drc=args.require_native_drc, session_id=args.session,
-                native_compare=args.native_compare, manifest=args.manifest)
+                native_compare=args.native_compare, manifest=args.manifest, fab=args.fab)
         elif args.command == "rollback":
             response = rollback(args.project, args.receipt)
         else:

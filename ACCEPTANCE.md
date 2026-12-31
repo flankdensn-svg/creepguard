@@ -16,6 +16,12 @@
 
 测试总数详见最新 `pytest -q` 输出。下列历史批次、定向回归及脚本演练分别记录，不累加为全量测试数。
 
+## 1.1.0 · 核心 6 制造文件反向验槽 (`verify --fab`)
+
+- 新增 [fab_verify.py](src/creepguard/fab_verify.py) 并接入 `verify --fab <gerber.zip|GKO|GM1>`（兼容无 `--receipt` 直接校验板内既有槽与配合 `--native-compare` 交叉校核 `manufacturing_hashes`/`manufacturing_slots_verified`）。
+- 覆盖 8 类故障注入回归（[test_core6_fab_verify.py](tests/test_core6_fab_verify.py)）：删槽、缩宽（`1.20→1.00 mm`）、轴偏移（`+0.20 mm`）、缩短（`-1.00 mm`）、旧版无槽包、英寸平移配准与错板外框、PTH `G85` 金属化槽冲突、不支持方言/zip-slip/缺 GKO。
+- 边界声明：仅覆盖嘉立创 RS-274X GKO + Excellon DRL 白名单方言；不支持的格式、增量坐标或缺失单位诚实返回 `UNMEASURED / FAB_FORMAT_UNSUPPORTED`（非通用 CAM/Gerber LVS，仍属软件 E3 级）。
+
 ## 1.1.0 · Batch 1 复验
 
 从源码根目录运行下列定向测试和外部工程复验。两者均不执行客户端 DRC。

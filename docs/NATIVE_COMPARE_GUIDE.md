@@ -126,7 +126,7 @@ $proof.added_records | ConvertTo-Json -Depth 50
 
 1. 重开同一副本并激活同一 PCB。逐槽对照记录 ID、层 12、轮廓、槽轴、宽度和位置，截图留档。复核前后规则快照，保留真实差异。重开若改写 PCB，先处理 `STALE_FILE`，禁止篡改回执。
 2. 用官方校验器做 **写回前后增量对比**：`& $exe format validate --file <epcb2> | Out-String`。旧 V2 `.epro` 转存的 `.epcb2` 常自带存量旧字段校验错误（如缺失新版本字段）；须先记录修复前基线错误数，写回后通过 `native.diff_format_validate` 核对 `delta_errors == 0` 且 `added_errors == []`（零新增错误）。
-3. 由客户端输出制造文件到工程外独立目录。保存导出选项、单位、板框和钻孔或铣槽文件。在制造文件查看器中核对槽数量、位置、长度、宽度和加工层。仅有文件哈希不能证明槽已输出。
+3. 由客户端输出制造文件到工程外独立目录。保存导出选项、单位、板框和钻孔或铣槽文件。推荐直接使用 `python -m creepguard.cli verify $p --receipt $r --fab "<gerber.zip或GKO>" --format text` 自动完成外框配准、PTH `G85` 金属化冲突拦截、槽宽/长度/轴差核对与实际 Gerber 槽爬电重算；不支持的方言或格式将诚实返回 `UNMEASURED / FAB_FORMAT_UNSUPPORTED`。仅有文件哈希不能证明槽已输出。
 4. 重新列会话，重开后 ID 可能改变。记录复验数据和制造文件哈希。
 
 ```powershell

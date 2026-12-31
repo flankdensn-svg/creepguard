@@ -160,9 +160,12 @@ python -m creepguard.cli fix $d --dry-run --config (Join-Path $d "creepguard_unc
 
 ```powershell
 python -m creepguard.cli verify $p --receipt $r --before $before
+python -m creepguard.cli verify $p --receipt $r --fab "<gerber.zip或GKO>" --format text
 python -m creepguard.cli verify $p --receipt $r --require-native-drc --session "<会话ID>"
 python -m creepguard.cli verify $p --receipt $r --before $before --require-native-drc --session "<会话ID>" --native-compare --manifest "<同板证据.json>"
 ```
+
+`--fab` 接受嘉立创 RS-274X 边框层（`.GKO`/`.GM1`）或完整 Gerber `.zip` 生产包：自动做防 zip-slip 校验与外框平移配准（含 `%MOIN*%` 英寸制转换），拦截金属化（PTH `G85`）隔离槽（`FAB_PLATED_SLOT`）、删槽/旧包（`FAB_SLOT_MISSING`）、缩宽（`FAB_SLOT_WIDTH_MISMATCH`）、偏移/缩短（`FAB_SLOT_GEOMETRY_MISMATCH`）与错板外框（`FAB_OUTLINE_MISMATCH`），并用**实际 Gerber 槽形反向重算**双态爬电与电气间隙（不通过报 `FAB_CREEPAGE_FAIL`）。仅覆盖嘉立创 RS-274X GKO + Excellon DRL 白名单方言，不支持的方言或增量坐标返回 `UNMEASURED / FAB_FORMAT_UNSUPPORTED`（非通用 CAM/Gerber LVS）。8 类故障注入回归见 [test_core6_fab_verify.py](tests/test_core6_fab_verify.py)。
 
 对照清单须绑定 `board_uuid`、`before_sha256` 和 `after_sha256`，并提供 `native_rules`、`before_items`、`slots_retained`、`manufacturing_hashes`、`manufacturing_slots_verified` 及 `evidence_kind`。可提供 `after_items` 或按[实机对照指南](docs/NATIVE_COMPARE_GUIDE.md)采集实时后测。语料目录的 `MANIFEST.json` 只描述来源与缓存。原生格式定义和客户端探测都不能替代同板 DRC。缺客户端时，`--require-native-drc` 或 `--native-compare` 返回 `2 / CLI_NOT_INSTALLED`，JSON 保留已知几何 `FAIL`。
 
