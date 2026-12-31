@@ -18,6 +18,10 @@ from .model import BoardIR
 from .plan import (
     PairTarget, Slot, _existing_cuts, document_keep_outs, slot_refusal_codes,
 )
+from .remediation import format_remediation_lines
+
+PACKAGE_BOUNDARY = ("PCB 开槽仅延长板面沿面路径，无法增大隔离器件封装本体外侧爬电/电气间隙"
+                    "（须按器件手册单独核验，例如 CA-IS374x 为 8 mm）")
 
 
 def _um(mm):
@@ -76,7 +80,7 @@ def _metric(m, req, path):
 
 def build_slider_payload(board: BoardIR, target: PairTarget, slot: Slot, *,
                          board_sha256: str = "", fab: FabProfile = FabProfile(),
-                         document: Document | None = None, other_slots=()) -> dict:
+                         document: Document | None = None, other_slots=(), isolation_refs=()) -> dict:
     """Vary one slot on a board *without* that slot. Keep all other cuts fixed."""
     req = target.thresholds
     x = req.x_groove.required_mm
@@ -112,7 +116,7 @@ def build_slider_payload(board: BoardIR, target: PairTarget, slot: Slot, *,
         trial = replace(slot, width_mm=width)
         check = evaluate_slot_effectiveness(width, x, fab)
         codes = (*check.codes, *slot_refusal_codes(
-            board, (*other_slots, trial), fab=fab, keep_outs=protected))
+            board, (*other_slots, trial), fab=fab, keep_outs=protected, isolation_refs=isolation_refs))
         cut = SlotInput("slider", trial.axis, width, True, tol)
         air, nominal, worst = measure([*existing, cut])
         rows.append({"w": w, "nom": sample(width, nominal, air, codes),
@@ -136,8 +140,12 @@ def _embedded(data):
 def render_html_report(payload: dict | None, *, title: str = "PCB", status: str | None = None,
                        evidence_kind: str = "LOCAL_GEOMETRY", native_code: str | None = None,
                        findings=(), codes=(), fixed: int = 0, refused: int = 0,
+                       native_summary: dict | None = None, remediation=(), underbody_policy=None,
+                       barrier_scope=None,
                        elapsed_ms: int | None = None, board_sha256: str = "") -> str:
-    """Return one self-contained page. Only JSON data blocks carry untrusted strings."""
+    """Return a self-contained page. A pre-bound native_summary supplies status,
+    totalCount and an optional rule_comparison. Only JSON carries untrusted text.
+    """
     if native_code is None:
         from . import native
 
@@ -148,11 +156,15 @@ def render_html_report(payload: dict | None, *, title: str = "PCB", status: str 
                          layer=payload["rule"]["layer"])]
     return _render_page(payload, title=title, status=status, evidence_kind=evidence_kind,
                         native_code=native_code, findings=findings, codes=codes, fixed=fixed,
+                        native_summary=native_summary, remediation=remediation,
+                        underbody_policy=underbody_policy, barrier_scope=barrier_scope,
                         refused=refused, elapsed_ms=elapsed_ms, board_sha256=board_sha256)
 
 
 def _render_page(payload, *, title, status, evidence_kind, native_code, findings, codes,
-                 fixed, refused, elapsed_ms, board_sha256, **extra):
+                 fixed, refused, elapsed_ms, board_sha256, native_summary: dict | None = None,
+                 remediation=(), underbody_policy=None, barrier_scope=None,
+                 show_package_boundary=False, **extra):
     # Stable finding indices distinguish multiple rules for the same pair and face.
     rows = []
     for f in findings:
@@ -166,7 +178,23 @@ def _render_page(payload, *, title, status, evidence_kind, native_code, findings
     if status is None:
         status = ("FAIL" if "FAIL" in states else "PASS" if states and set(states) == {"PASS"}
                   else "UNMEASURED")
+    badge = f"原生 DRC · UNMEASURED / {native_code}"
+    if native_summary:
+        count = native_summary.get("totalCount", native_summary.get("violations"))
+        state = native_summary.get("status")
+        if (type(count) is int and count >= 0 and state in ("PASS", "FAIL")
+                and (state == "FAIL" or count == 0)):
+            comparison = native_summary.get("rule_comparison", "NATIVE_RULES_NOT_COMPARABLE")
+            badge = f"原生 DRC · {state} ({count} 违例) · 规则对照 {comparison}"
+        else:
+            native_summary = None
+    boundary = (show_package_boundary or underbody_policy or payload or fixed
+                or extra.get("layers", {}).get("slots"))
     meta = dict(title=title, status=status, evidence=evidence_kind, native=native_code,
+                native_summary=native_summary, native_badge=badge, remediation=remediation,
+                repair_lines=[format_remediation_lines([item]) for item in remediation],
+                underbody_policy=underbody_policy or {}, barrier_scope=barrier_scope or {},
+                package_boundary=PACKAGE_BOUNDARY if boundary else "",
                 findings=rows, codes=codes, fixed=fixed, refused=refused, elapsed=elapsed_ms,
                 violations=states.count("FAIL") if rows else None,
                 margin=min((f["margin"] for f in rows if f["margin"] is not None), default=None),
@@ -194,7 +222,11 @@ h2{font-size:18px}#status{font:800 clamp(27px,4vw,40px)/1.3 monospace;padding:2p
 .pass{color:#00694f}.fail{color:#ae2436}.warn{color:#885200}#status.pass,.badge.pass{background:#c5f5e4}
 #status.fail,.badge.fail{background:#ffd3d3}#status.warn,.badge.warn{background:#ffe3ac}
 #badges{margin-top:12px;gap:7px}.badge{font:700 13px/1.4 monospace;padding:4px 8px;border-radius:5px;
-overflow-wrap:anywhere}#evidence{background:#b0f2ea;color:#064d50}#native{background:#ffe3ac;color:#744400}
+overflow-wrap:anywhere}#evidence{background:#b0f2ea;color:#064d50}
+#scope,#repairs{overflow-wrap:anywhere}#scope .warn{font-weight:700}
+#scope details,#repairs details{margin-top:8px;padding:8px 12px;background:#f5f8fa;border-radius:6px}
+#scope summary,#repairs summary{font-weight:700;font-size:14px}#repairs p{margin-top:6px}
+#repairs code{display:block;white-space:pre-wrap;color:#195795;margin-top:8px;user-select:all}
 summary{cursor:pointer;font-size:13px}#export{background:#82e3d5;color:#103e42;border:none;font-weight:700}
 .stats{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:14px}
 .stats div{background:#203b47;border-radius:6px;padding:8px 14px;color:#b8cdd6;font-size:13px}
@@ -257,6 +289,8 @@ REAL_OPENSOURCE 已核验来源 · SYNTHETIC(E1/E2) 合成 · LOCAL_GEOMETRY 本
 <div>拒改数<b id="refused"></b></div><div>耗时 · ms<b id="elapsed"></b></div></div>
 </div></header>
 <main><noscript>请启用本地 JavaScript 查看报告。</noscript>
+<section id="scope" hidden><h2>隔离带覆盖范围与体下开槽</h2></section>
+<section id="repairs" hidden><h2>可执行修复清单</h2></section>
 <section>
 <div id="advice" hidden></div>
 <div id="lab">
@@ -339,7 +373,29 @@ function cell(tr,text,style='',span=1){
 }
 for(const id of ['title','status','evidence','violations','fixed','refused','elapsed'])put(id,meta[id]);
 el('status').className=tone(meta.status);
-put('native','原生 DRC · UNMEASURED / '+meta.native);
+put('native',meta.native_badge);
+el('native').className='badge '+tone(meta.native_summary?.status);
+const scope=el('scope'), policy=Object.entries(meta.underbody_policy);
+if(meta.barrier_scope.warning){
+  scope.append(element('p',meta.barrier_scope.code+' · '+meta.barrier_scope.warning,'warn'));
+  for(const edge of meta.barrier_scope.uncovered_edges){
+    const group=element('details','');
+    group.append(element('summary',edge.component_ref+' · 未覆盖 '+edge.uncovered_pairs.length+' 对'),
+      element('p',edge.uncovered_pairs.map(p=>p.join(' ↔ ')).join('，')));
+    scope.append(group);
+  }
+}
+if(policy.length)scope.append(element('p',policy.map(([ref,value])=>ref+' · '+value).join('　')));
+if(meta.package_boundary)scope.append(element('p',meta.package_boundary,'hint'));
+scope.hidden=scope.childElementCount===1;
+for(const [i,[title,...lines]] of meta.repair_lines.entries()){
+  const group=element('details',''), item=meta.remediation[i];
+  group.open=i===0;
+  group.append(element('summary',title,item.severity==='FAIL'?'fail':'warn'));
+  for(const line of lines.slice(0,-1))group.append(element('p',line));
+  group.append(element('code',item.recheck_cmd));
+  el('repairs').hidden=false;el('repairs').append(group);
+}
 put('margin',mm(meta.margin));put('codes',meta.codes.join(' · '));put('hash','SHA-256  '+meta.hash);
 for(const code of ['UNKNOWN_DOMAIN','TOLERANCE_MARGIN_WARNING','CLEARANCE_FAIL']){
   if(meta.codes.includes(code))el('warnings').append(element('span',code,'badge '+(code==='CLEARANCE_FAIL'?'fail':'warn')));
@@ -554,7 +610,7 @@ for(const b of modes)b.onclick=()=>{mode=b.dataset.mode;draw()};
 filter(false);
 if(order.length)selectPair(target>=0?target:order[0].i);
 el('export').onclick=()=>{
-  const {layers,...summary}=meta;
+  const {layers,repair_lines,...summary}=meta;
   summary.units='um';
   summary.slots=slots.map(({id,width,minimum})=>({id,width,minimum}));
   summary.selection=selection;

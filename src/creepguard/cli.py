@@ -19,6 +19,7 @@ from . import native
 from .schema import KNOWN_OFFICIAL_SCHEMA_CONFLICT
 
 if TYPE_CHECKING:
+    from .domain import DomainModel
     from .fab import FabProfile
     from .log import Document
     from .model import BoardIR
@@ -110,11 +111,24 @@ class Assessment:
     blocks: list[str]
     geometry: str
     codes: list[str]
-    isolation_refs: tuple[str, ...] = ()
+    domains: DomainModel | None = None
+    underbody_policy: dict[str, str] = field(default_factory=dict)
+    barrier_scope: dict = field(default_factory=dict)
     display_findings: list[dict] = field(default_factory=list, init=False, repr=False, compare=False)
 
+    @property
+    def isolation_refs(self) -> tuple[str, ...]:
+        from .domain import UNDERBODY_VERIFIED
+
+        return tuple(sorted(ref for ref, policy in self.underbody_policy.items()
+                            if policy == UNDERBODY_VERIFIED))
+
     def inspection(self):
+        from .remediation import build_remediation
+
         return result(self.geometry, self.codes, findings=self.findings, units="um",
+                      remediation=build_remediation(self), underbody_policy=self.underbody_policy,
+                      barrier_scope=self.barrier_scope,
                       board_uuid=self.board.board_uuid, title=self.board.title,
                       project_sha256=self.project.sha256, board_sha256=self.sha,
                       project_kind=self.project.project_kind, config_sha256=self.config_sha)
@@ -184,6 +198,66 @@ def _targets(board, domains, cfg, blocks):
     return targets
 
 
+def _quick_targets(board, domains, cfg, blocks, pairs, pd):
+    """Measure the requested conductors without inheriting signed pair requirements."""
+    from .domain import UNKNOWN_DOMAIN, PairRule
+    from .plan import PairTarget
+    from .rules import RULE_UNVERIFIED, PairThresholds, resolve_requirement
+
+    layers = {}
+    for c in board.copper:
+        if c.net_name and c.layer_id in (1, 2):
+            layers.setdefault(c.net_name, set()).add(c.layer_id)
+    quick_standard = dict(cfg.standard)
+    quick_standard.update(standard_id="IEC 60664-1", edition="2020",
+                          pollution_degree=pd, allow_clearance_reduction=False)
+    blocks.append(RULE_UNVERIFIED)
+    targets = []
+    for pair in pairs:
+        if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                or not all(isinstance(n, str) and n.strip() for n in pair) or pair[0] == pair[1]):
+            raise OperationError("INVALID_PAIR", "请指定两个非空且不同的网络名")
+        a, b = pair
+        if any(domains.net_to_domain.get(n, UNKNOWN_DOMAIN) == UNKNOWN_DOMAIN for n in pair):
+            blocks.append(UNKNOWN_DOMAIN)
+        if a not in layers or b not in layers:
+            blocks.append("MISSING_CONDUCTOR")
+            continue
+        faces = layers[a] & layers[b]
+        if not faces:
+            blocks.append("CROSS_LAYER_UNSUPPORTED")
+            continue
+        rule = PairRule(f"net:{a}", f"net:{b}", "BASIC", state="UNMEASURED",
+                        basis="QUICK_PAIR_AUDIT", source="cli:--pair", spec_confirmed=False)
+        # Only X may use the public groove row. M3 still rejects both distance
+        # requirements, including when the project's normal rules are signed.
+        thresholds = PairThresholds(
+            resolve_requirement(rule, {}, metric="CREEPAGE"),
+            resolve_requirement(rule, {}, metric="CLEARANCE"),
+            resolve_requirement(replace(rule, state="NORMAL"), quick_standard, metric="X_GROOVE"),
+            write_allowed=False, refusal_reasons=("PAIR_STATE=UNMEASURED", RULE_UNVERIFIED))
+        targets.extend((PairTarget(a, b, thresholds, layer), False) for layer in sorted(faces))
+    return targets
+
+
+def _barrier_scope(board, domains, targets):
+    """Coverage of cross-side net pairs present on this PCB, independent of verdict."""
+    present = {c.net_name for c in board.copper} | {p.net_name for p in board.pours}
+    tested = {frozenset((t.net_a, t.net_b)) for t in targets}
+    uncovered = []
+    for edge in domains.edges:
+        left = sorted(present.intersection(edge.side_a_nets))
+        right = sorted(present.intersection(edge.side_b_nets))
+        missing = [[a, b] for a in left for b in right if frozenset((a, b)) not in tested]
+        if missing:
+            uncovered.append(dict(component_ref=edge.component_ref, device_type=edge.device_type,
+                                  side_a_nets=left, side_b_nets=right, uncovered_pairs=missing))
+    scope = dict(uncovered_edges=uncovered)
+    if uncovered:
+        scope.update(code="PARTIAL_BARRIER_SCOPE", warning="局部网络对通过不代表完整隔离带通过")
+    return scope
+
+
 def _measure(board, targets, doc, fab, codes):
     from .air import _attribute_clearance, _net_copper, compute_clearance
     from .creep import measure_pair_both_distances
@@ -224,6 +298,8 @@ def _measure(board, targets, doc, fab, codes):
         gap = _metric(air, req.clearance, [air.point_a, air.point_b])
         if gap["state"] == "FAIL":
             codes.append("CLEARANCE_FAIL")
+            details[-1]["contact"] = dict(lower_mm=air.lower_mm, point_a=air.point_a,
+                                           point_b=air.point_b)
         if "FAIL" in (nom["state"], worst["state"]):
             codes.append("CREEPAGE_FAIL")
         findings.append(dict(layer=t.layer_id, air=gap, creep=nom, worst=worst,
@@ -232,7 +308,7 @@ def _measure(board, targets, doc, fab, codes):
     return findings, details
 
 
-def assess(project, config=None, board=None) -> Assessment:
+def assess(project, config=None, board=None, *, quick_pairs=None, quick_pd=None) -> Assessment:
     from .domain import CreepGuardConfig, build_domain_model, load_creepguard_config
     from .fab import FabProfile
     from .model import build_boards, build_schematics
@@ -268,24 +344,38 @@ def assess(project, config=None, board=None) -> Assessment:
     notes = [*loaded.diagnostics, *pcb.diagnostics, *domains.diagnostics,
              *(d for page in pages for d in page.diagnostics)]
     blocks.extend(d.code for d in notes if d.code not in ("DOMAIN_HINT", "DUPLICATE_RECORD"))
-    configured = _targets(pcb, domains, cfg, blocks)
+    codes = []
+    if quick_pairs is None:
+        configured = _targets(pcb, domains, cfg, blocks)
+    else:
+        degree = quick_pd or cfg.standard.get("pollution_degree")
+        if degree is None:
+            codes.append("QUICK_AUDIT_DEFAULT_PD2")
+            degree = "PD2"
+        configured = _quick_targets(pcb, domains, cfg, blocks, quick_pairs, degree)
     targets = [target for target, _ in configured]
-    codes = list(blocks)
+    codes.extend(blocks)
     findings, details = _measure(pcb, targets, doc, fab, codes)
     states = [f["state"] for f in findings]
     if blocks or not findings:
         states.append("UNMEASURED")
     if domains.bypass_shorts:
         states.append("FAIL")
-    iso_refs = tuple(sorted({e.component_ref for e in domains.edges if e.component_ref}))
+    scope = _barrier_scope(pcb, domains, targets)
+    if scope["uncovered_edges"]:
+        codes.append(scope["code"])
     assessment = Assessment(loaded, pcb, doc, source, loaded.source_hashes[name], cfg_path,
                             cfg_sha, fab, targets, findings, list(dict.fromkeys(blocks)),
-                            _state(states), list(dict.fromkeys(codes)), iso_refs)
-    # Keep presentation fields out of inspect/verify JSON, rule snapshots and plan IDs.
+                            _state(states), list(dict.fromkeys(codes)), domains=domains,
+                            underbody_policy=dict(sorted(domains.underbody_policy.items())),
+                            barrier_scope=scope)
+    # Keep presentation fields out of configured findings, rule snapshots and plan IDs.
     # Match by target order: multiple operating states can share a pair and layer.
     assessment.display_findings = [
         dict(f, **detail, spec_confirmed=confirmed)
         for f, detail, (_, confirmed) in zip(findings, details, configured, strict=True)]
+    if quick_pairs is not None:
+        assessment.findings = assessment.display_findings
     return assessment
 
 
@@ -299,6 +389,8 @@ def _finite(value):
 
 
 def preview(a: Assessment, plan: FixPlan | None):
+    from .remediation import build_remediation
+
     status = plan.status if plan else "REFUSED"
     reasons = list(plan.refusal_codes) if plan else a.blocks
     diff = _finite(asdict(plan)) if plan else {"slots": [], "findings": a.findings}
@@ -307,7 +399,8 @@ def preview(a: Assessment, plan: FixPlan | None):
         state = "UNMEASURED"
     return result(state, reasons, status=status, geometry_before=a.geometry,
                   project_sha256=a.project.sha256, planId=plan.plan_id if plan else None,
-                  diff=diff, refusal_codes=reasons)
+                  diff=diff, refusal_codes=reasons, remediation=build_remediation(a, plan),
+                  underbody_policy=a.underbody_policy, barrier_scope=a.barrier_scope)
 
 
 def apply(a: Assessment, plan: FixPlan, *, out_dir=None):
@@ -550,7 +643,8 @@ def _slider(a, plan, proof, index, existing):
             break
     others = slots[:index] + slots[index+1:]
     payload = build_slider_payload(board, a.targets[target_index], slots[index], board_sha256=a.sha,
-                                   document=a.doc, fab=a.fab, other_slots=others)
+                                   document=a.doc, fab=a.fab, other_slots=others,
+                                   isolation_refs=a.isolation_refs)
     # Reopened cuts already appear in the board layer. Only draw additional
     # planned cuts in simulations, including the selected-slot omission.
     fixed = [] if removed else [_slot_outline(s) for s in others]
@@ -595,18 +689,79 @@ def _evidence_kind(a):
                 and item.get("board_uuid") == a.board.board_uuid
                 and all(item.get(k) for k in ("url", "commit", "license"))):
             return "REAL_OPENSOURCE"
+    if isinstance(data, dict):
+        for item in data.get("goal4_real_isolated_eprj3", []):
+            if (isinstance(item, dict) and item.get("board_uuid") == a.board.board_uuid
+                    and all(isinstance(item.get(k), str) and item[k].strip()
+                            for k in ("repository", "commit", "license", "original_sha256"))):
+                return "REAL_OPENSOURCE"
     return "LOCAL_GEOMETRY"
+
+
+def _bound_native_summary(a, path):
+    """Bind the supplied post-check to these exact PCB bytes, never to geometry status."""
+    if not path:
+        return None
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or data.get("board_uuid") != a.board.board_uuid:
+        return None
+    hashes = [data[k] for k in ("after_sha256", "board_sha256") if k in data]
+    if not hashes or any(value != a.sha for value in hashes):
+        return None
+    drc = data.get("after_items", data.get("drc", data.get("native_drc", data)))
+    if isinstance(drc, list):
+        rows, complete = native._items(drc)
+        if not complete:
+            return None
+        count, state = len(rows), "FAIL" if rows else "PASS"
+    elif isinstance(drc, dict):
+        # Accept a full checkDetailed result or a counted DRC summary. Reject
+        # incomplete detail lists, failed checks and contradictory summaries.
+        count = drc.get("totalCount", drc.get("violation_count"))
+        if "state" in drc and drc["state"] not in ("passed", "failed"):
+            return None
+        if type(drc.get("violations")) is int and "state" not in drc and "items" not in drc:
+            if count is not None and count != drc["violations"]:
+                return None
+            count = drc["violations"]
+        elif "items" in drc or "violations" in drc:
+            _, complete = native._items(drc)
+            if not complete:
+                return None
+        failed = drc.get("failedItems", None if "state" in drc else 0)
+        if type(failed) is not int or failed or type(count) is not int or count < 0:
+            return None
+        state = {"passed": "PASS", "failed": "FAIL"}.get(drc.get("state"))
+        if state is None:
+            state = drc.get("native_status", drc.get("status") if drc is not data else None)
+            state = state or data.get("native_status")
+    else:
+        return None
+    if (state not in ("PASS", "FAIL") or (state == "PASS" and count)
+            or data.get("native_status", state) != state):
+        return None
+    same, diffs = native._compare_pair_rules(
+        [(t.net_a, t.net_b) for t in a.targets], [f["thresholds"] for f in a.findings],
+        data.get("native_rules"))
+    comparison = "COMPARABLE" if same else "NATIVE_RULES_NOT_COMPARABLE"
+    if any(d["reason"] == "RULE_MISMATCH" for d in diffs):
+        comparison = "RULE_MISMATCH"
+    return dict(status=state, totalCount=count, rule_comparison=comparison)
 
 
 def _report(args):
     from .receipt import read_receipt
+    from .remediation import build_remediation
     from .report import _board_layers, _board_slots, _render_page
 
     start = perf_counter()
     out = _output_path(args.out, args.project, args.config, args.receipt)
+    if args.native_manifest and out.resolve() == args.native_manifest.resolve():
+        raise OperationError("UNSAFE_OUTPUT")
     proof = read_receipt(args.receipt) if args.receipt else None
     selected = args.board or (proof.geometry.get("board_uuid") if proof else None)
     a = assess(args.project, args.config, selected)
+    native_summary = _bound_native_summary(a, args.native_manifest)
     if proof:
         _check_receipt(a, proof)
     plan = None if proof else a.plan()
@@ -618,6 +773,9 @@ def _report(args):
     html = _render_page(
         payload, title=a.board.title, status=a.geometry, evidence_kind=_evidence_kind(a),
         native_code=native_code, findings=a.display_findings, codes=codes,
+        native_summary=native_summary, remediation=build_remediation(a, plan),
+        underbody_policy=a.underbody_policy, barrier_scope=a.barrier_scope,
+        show_package_boundary=bool(a.domains.edges or (plan and plan.status != "NO_CHANGE")),
         simulation=simulation, layers=_board_layers(a.board, a.targets, existing, a.fab),
         shift_suggestions=[asdict(s) for s in plan.shift_suggestions] if plan else [],
         fixed=len(proof.added_records) if proof else 0, refused=int(refused),
@@ -756,6 +914,28 @@ def _format_text(response, command, assessment=None, plan=None):
     lines.append(status + "  " + " ".join(response["codes"]))
     if assessment is not None and command == "fix":
         lines.extend(_fix_lines(assessment, plan))
+    if assessment is not None:
+        from .report import PACKAGE_BOUNDARY
+
+        scope = assessment.barrier_scope
+        if scope.get("uncovered_edges"):
+            lines.append(f"{scope['code']}  {scope['warning']}")
+            for edge in scope["uncovered_edges"]:
+                missing = edge["uncovered_pairs"]
+                pairs = ", ".join(" / ".join(p) for p in missing[:4])
+                suffix = " …" if len(missing) > 4 else ""
+                lines.append(f"  {edge['component_ref']}  未覆盖 {len(missing)} 对  {pairs}{suffix}")
+        if assessment.underbody_policy:
+            lines.append("体下开槽  " + "  ".join(f"{ref}={value}" for ref, value
+                                                  in assessment.underbody_policy.items()))
+        if (assessment.underbody_policy or (assessment.domains and assessment.domains.edges) or plan
+                or any(h.source_type == "FILL" for h in assessment.board.holes)):
+            lines.append(PACKAGE_BOUNDARY)
+    if command in ("inspect", "fix") and response.get("remediation"):
+        from .remediation import format_remediation_lines
+
+        lines.append("可执行修复清单")
+        lines.extend(format_remediation_lines(response["remediation"]))
     if "receipt" in response:
         lines.append(f"receipt={response['receipt']}")
     for name, value in response.get("checks", {}).items():
@@ -793,6 +973,10 @@ def _parser():
             sub.add_argument("--json", action="store_true")
         elif name == "inspect":
             sub.add_argument("--out", type=Path)
+            sub.add_argument("--pair", nargs=2, action="append", metavar=("NET_A", "NET_B"),
+                             help="可重复的只读网络对快检，无需签核配置")
+            sub.add_argument("--pd", choices=("PD1", "PD2", "PD3"), default=None,
+                             help="仅用于 --pair 的计槽门槛，未配置时默认 PD2")
         elif name == "fix":
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true")
@@ -808,6 +992,7 @@ def _parser():
             sub.add_argument("--native-compare", action="store_true")
             sub.add_argument("--manifest", type=Path)
         elif name == "report":
+            sub.add_argument("--native-manifest", type=Path, help="与当前板 UUID、SHA-256 绑定的原生 DRC 记录")
             sub.add_argument("--out", required=True, type=Path)
             sub.add_argument("--slot-index", type=int, default=0, help="槽序号，从 0 开始")
         elif name == "mcp":
@@ -833,13 +1018,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "report" and args.slot_index < 0:
         parser.error("--slot-index must be non-negative")
+    if args.command == "inspect" and args.pd and not args.pair:
+        parser.error("--pd requires --pair")
     as_text = getattr(args, "format", None) == "text"
     assessment = plan = None
     try:
         if args.command == "doctor":
             response = doctor()
         elif args.command == "inspect":
-            assessment = assess(args.project, args.config, args.board)
+            assessment = assess(args.project, args.config, args.board,
+                                quick_pairs=args.pair, quick_pd=args.pd)
             response = assessment.inspection()
         elif args.command == "fix":
             response, assessment, plan = _fix(args)

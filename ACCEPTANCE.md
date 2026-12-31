@@ -1,8 +1,8 @@
-# CreepGuard 1.0.0 · M7 验收与 I01–I09 回归记录
+# CreepGuard 1.1.0 · Batch 1 验收与历史回归记录
 
 #嘉立创EDA AI生态热身赛
 
-**合成闭环与真实板 `XDS110_高速隔离版` 实机开槽闭环均已通过，G4 合格真实隔离 `.eprj3` 已在 `JLCEDA Pro V4.1.148` 完成 3 / 3 实机对照（E3 级：真实开源工程 + 真实客户端 + 真实 Gerber，非 E4 物理打样）。** 三块真实 GPL-3.0 工程（固定 commit `1e0df006834c15b9d7408d29e9a520b8d47c0362`，原件未入本 MIT 仓库）：
+**G4 外部软件 E3 记录覆盖 3 / 3 份真实隔离工程。** 下表来自既有的 `JLCEDA Pro V4.1.148` 客户端记录。三份 GPL-3.0 工程固定在提交 `1e0df006834c15b9d7408d29e9a520b8d47c0362`。原件、转存文件和制造文件均保存在本 MIT 仓库外。
 
 | 真实 GPL-3.0 `.eprj3` 工程 | 隔离拓扑依据 | CreepGuard `fix --apply` | 字节/回滚 | `format.validate` 增量 | 实机 `V4.1.148 checkDetailed()` |
 | :--- | :--- | :--- | :---: | :---: | :--- |
@@ -15,6 +15,32 @@
 [离线总览脚本](benchmarks/verify_all.py) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md) · [三分钟演示分镜](docs/DEMO_SCRIPT.md) · [操作手册](skills/creepguard/SKILL.md)
 
 测试总数详见最新 `pytest -q` 输出。下列历史批次、定向回归及脚本演练分别记录，不累加为全量测试数。
+
+## 1.1.0 · Batch 1 复验
+
+从源码根目录运行下列定向测试和外部工程复验。两者均不执行客户端 DRC。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+pytest -q tests/test_batch1_quick_audit_and_remediation.py tests/test_cli_skeleton.py tests/test_iter05_gemini.py tests/test_iter06_codex.py tests/test_live_v4148_fixes.py tests/test_cli_mcp_html.py
+python benchmarks/verify_all.py --real-eprj3-dir "<外部转存目录>" --json
+```
+
+2026-12-31 的本地复验中，定向测试 **57 项通过**，另跑 `pytest -q` **365 项通过**，包括原有 343 项和 Batch 1 新增 22 项。I06 对照仍为 `clearance 588 -> 12`。无头 Chrome 在合成数据上核对了 DRC 徽章、独立的几何判定、范围警示、封装边界及修复清单。
+
+指定外部目录时，`goal4_local_verification=PASS`。XDS110 工况 A 的 L1 名义沿面从 [6382, 6383] µm 增至 [8312, 8319] µm，最坏为 [8174, 8180] µm。37 档报告标记了局部范围，回滚后逐字节一致。工况 B 检查 422 个网络对与板层组合，空气不足而拒改。半桥和 50W 工程各定位到 1 个缺缓存的覆铜区域，50W 板另有 24 段板框和 4 个异常端点。外部转存目录的 23 个文件前后哈希一致。
+
+本次客户端探测为 `UNMEASURED / CLI_EXIT_ERROR`。没有重新执行原生 DRC、格式校验或 Gerber 导出。文首客户端数据仅为既有软件 E3 记录。
+
+| 检查项 | 验收判据 |
+| --- | --- |
+| 只读快检 | `inspect --pair A B` 可重复，无需 TOML。PD1、PD2、PD3 分别按 0.25、1.0、1.5 mm 计槽。缺省且未配置时给出 `QUICK_AUDIT_DEFAULT_PD2`。双距有区间和路径也保持要求值为空、禁止写回，退出 2。旁路短接退出 1，`fix --pair` 退出 64 |
+| 可执行修复清单 | `inspection` 与预演 JSON 提供 `remediation`。逐项核对对象、坐标、步骤和复验命令，文本和离线 HTML 可读。半桥缺缓存，50W 板缺缓存且板框未闭合 |
+| 体下开槽三态 | `UNDERBODY_VERIFIED` 允许在器件引脚之间搜索，`UNDERBODY_REVIEW_REQUIRED`、`UNDERBODY_FORBIDDEN` 保留凸包。XDS110 上 U42、U43 可搜索，U45 禁止。长候选被保护区截断时可缩短重试一次，所有障碍与双态判据重新检查 |
+| 局部与完整范围 | 工况 A 只签核 `EXT_3V3 ↔ XDS_VCC` 的沿面 8.0、空气 4.0 mm，须有 `PARTIAL_BARRIER_SCOPE`。工况 B 覆盖 U45、U43 等隔离边，须以 `5V ↔ AGND` 约 0.940 mm 拒改。PCB 开槽不改变封装本体的爬电或电气间隙 |
+| 原生证据 | `report --native-manifest` 核对板 UUID 和当前 PCB SHA-256。缺证据、绑定不符或明细不完整时保留 `UNMEASURED`。徽章的 DRC 结果与同规对照分列 |
+
+省略 `--real-eprj3-dir` 时，`goal4_local_verification` 为 `EXTERNAL_NOT_PROVIDED`。指定目录后，脚本按板 UUID 定位，只将 XDS110 读入仓库外的临时副本。工况 A 核对写回前、复验后的 L1 距离区间、37 档报告和逐字节回滚。工况 B 及另两板核对预演拒改。以上测试配置仅确认软件回归条件，不构成安全签核。
 
 ## 验收范围
 
@@ -36,7 +62,7 @@
 | [I03](tests/test_iter03_gemini.py) | 超出父 `POUR` 或板框 0.01 mm 容差时，`POURED_OUT_OF_PARENT` 拒写。隔离器引脚分组、残缺引脚和旁路短接分别回归 |
 | [I04](tests/test_iter04_codex.py) | 三态规则选择器区分匹配、不匹配、未知。未知作用域可能胜出或并列时以 `RULE_SELECTOR_UNRESOLVED` 阻断。原生零值不能豁免签核或空气要求 |
 | [I05](tests/test_iter05_gemini.py) | Top-3 候选槽方案比较最坏裕量、槽数和面积，另列铜边余量。`detoured_slot_ids` 按实际路径转折归因，排除远槽与桥接槽。重读后显示实际 `FILL` ID |
-| [I06](tests/test_iter06_codex.py) | 带孔圆焊盘（含通孔）按解析外缘精确计算空气间隙，沿面包络排除钻孔。继电器板单次规划的 Clearance 缓存使调用数 **456→12**，与无缓存参考的计划 ID、候选、路径和反事实一致 |
+| [I06](tests/test_iter06_codex.py) | 带孔圆焊盘（含通孔）按解析外缘精确计算空气间隙，沿面包络排除钻孔。继电器板单次规划的 Clearance 缓存使调用数 **588→12**，与无缓存参考的计划 ID、候选、路径和反事实一致 |
 | [I07](tests/test_iter07_gemini.py) | HTML 网络对导航、毫米网格、动态比例尺、离线 JSON 导出及恶意网络名转义。断言覆盖导出页面和嵌入数据，浏览器交互需另验 |
 | [I08](tests/test_iter08_codex.py) | 锁内绑定回执，替换前复核临时文件。`os.link` 独占发布回执副本，冲突或不支持硬链接时原始回执仍可回滚。此时可能为 `APPLIED / RECEIPT_COPY_FAILED / 2`，严禁重复写回 |
 
@@ -87,7 +113,7 @@ pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
 
 I02–I03 按表中顺序核对有父记录的覆铜 25、42、18 组。无父记录的缓存分别为 0、46、14 组，按 `ORPHAN_POURED` 单独诊断，不计入 85/85。该尺度回归覆盖已观察的 `editVersion` 3.2.91 和 4.1.140。
 
-下载地址指向分支。上游提交号未提供，清单以字节数和内容哈希锁定。`sayhellotojungle/openups` 因 `LICENSE_UNVERIFIED` 排除。另三项 V2 `.epro` 仅为转存候选，须保留许可依据，经客户端另存为原生 `.eprj3`，再核对隔离拓扑及同板实机证据。
+下载地址指向分支。上游提交号未提供，清单以字节数和内容哈希锁定。`sayhellotojungle/openups` 因 `LICENSE_UNVERIFIED` 排除。另三项 V2 `.epro` 已转存为原生 `.eprj3`，仅纳入文首单列的外部 E3 记录。
 
 ## SYNTHETIC(E1/E2) · 三套合成工程
 
@@ -129,8 +155,8 @@ M7 该次写回后的 PCB SHA-256 为 `b15ab28eccdd749fcd33db812f0cf3747593a3329
 
 `PYTHONPATH=src pytest -q tests/test_m5_plan_write_native.py` 定向复跑 **56 项通过**。离线 Stub 按无序网络对核对爬电阈值，允许绝对差 ≤ 1e-6 mm。6.0 mm 与 1.0 mm 失配时，即使 DRC 差异为空，仍返回 `RULE_MISMATCH` 并记录 `rule_diffs`。几何通过时总结果为 `UNMEASURED / 2`，已有几何失败时保留 `FAIL / 1`。原生规则经 `rule_mm` 换算一致且其余证据齐全时，Stub 对照通过。实机仍为 **`UNMEASURED / CLI_NOT_INSTALLED`**。
 
-## 未测边界
+## I09 当时的未测边界
 
 I09 仅授权上述定向测试。没有执行全量 pytest、I01–I08 复跑、独立 MCP 会话、浏览器交互、联网下载、安装流程、原版标准复核、原生格式验证、客户端 DRC 或制造文件复验。`spec_confirmed=true` 在合成用例中仅适用于测试约定。未核验标准条目仍按 `RULE_UNVERIFIED → UNMEASURED` 禁写。
 
-另行复现可运行 `python benchmarks/verify_all.py` 或追加 `--json`。它只校验本地缓存、探测客户端并在临时副本演练三套合成工程。缺缓存项标为 `UNMEASURED`，脚本仍可能退出 `0`。查看各项状态，不能据汇总退出码推定实机通过。详见 [README](README.md)。
+默认运行 `python benchmarks/verify_all.py` 或追加 `--json` 时只校验本地缓存、探测客户端并在临时副本演练三套合成工程。缺缓存项标为 `UNMEASURED`，脚本仍可能退出 `0`。指定外部目录可另做本地几何复验，不能据汇总退出码推定实机通过。详见 [README](README.md)。

@@ -226,6 +226,13 @@ def _web_fails(axis: LineString, other: BaseGeometry, limit: float, *, distance=
     return squared < Decimal(str(limit)) ** 2
 
 
+@dataclass(frozen=True, slots=True)
+class _Rejection(Diagnostic):
+    """One witnessed contact per obstacle, in PCB millimetres."""
+
+    locations: tuple[dict, ...] = ()
+
+
 class _Obstacles:
     """Keep exact capsule distances for all limits, even at rounded tips."""
 
@@ -243,10 +250,11 @@ class _Obstacles:
         # Only document-matched round slots have exact axes. Never substitute
         # the inscribed disk used for creepage credit for an actual hole.
         self.round_slots = {s.slot_id: s for s in existing if isinstance(s.geom, LineString)}
-        self.blocked_by = defaultdict(set)
+        self.blocked_by = defaultdict(dict)
         self.blocks = _board_blocks(board, fab)
         iso_refs = frozenset(isolation_refs)
         protected = list(keep_outs)
+        self.protected_sources = [f"keep_out:{i}" for i in range(len(protected))]
         parts = defaultdict(list)
         for part in board.components:
             if part.ref not in iso_refs:
@@ -255,9 +263,12 @@ class _Obstacles:
             if feature.component_ref:
                 if feature.component_ref in iso_refs:
                     protected.append(feature.geom)
+                    self.protected_sources.append(f"component:{feature.component_ref}")
                 else:
                     parts[feature.component_ref].append(feature.geom)
-        protected.extend(union_all(shapes).convex_hull for shapes in parts.values())
+        for ref, shapes in parts.items():
+            protected.append(union_all(shapes).convex_hull)
+            self.protected_sources.append(f"component:{ref}")
         self.protected = STRtree(protected)
         pours = []
         self.pour_ids = []
@@ -291,9 +302,9 @@ class _Obstacles:
         fab = self.fab
         codes = set()
 
-        def reject(code, source):
+        def reject(code, source, obstacle=None):
             codes.add(code)
-            self.blocked_by[code].add(source)
+            self.blocked_by[code].setdefault(source, (axis, obstacle) if obstacle is not None else None)
 
         axes = []
         for slot in slots:
@@ -304,14 +315,17 @@ class _Obstacles:
             radius = slot.sweep_radius(fab)
             distance, feature = self._nearest_copper(axis)
             if distance < radius + fab.default_copper_to_slot_mm:
-                reject(COPPER_HIT, f"copper:L{feature.layer_id}:{feature.source_id} ({feature.net_name})")
+                reject(COPPER_HIT, f"copper:L{feature.layer_id}:{feature.source_id} ({feature.net_name})",
+                       feature.geom)
             if _distance(self.pours, axis) <= radius:
-                reject(REPOUR_REQUIRED, f"pour:{self.pour_ids[self.pours.nearest(axis)]}")
+                i = self.pours.nearest(axis)
+                reject(REPOUR_REQUIRED, f"pour:{self.pour_ids[i]}", self.pours.geometries[i])
             if _distance(self.protected, axis) <= radius:
-                codes.add(KEEP_OUT)
+                i = self.protected.nearest(axis)
+                reject(KEEP_OUT, self.protected_sources[i], self.protected.geometries[i])
             if (not self.outline.covers(axis)
                     or axis.distance(self.outline.exterior) < radius + fab.min_edge_bridge_mm):
-                reject(WEB_FAIL, "board edge:exterior")
+                reject(WEB_FAIL, "board edge:exterior", self.outline.exterior)
             for hole in self.holes:
                 cut = self.round_slots.get(hole.source_id)
                 # Both cutters can move towards the web. Compare the full
@@ -325,17 +339,17 @@ class _Obstacles:
                 distance = axis.distance(other)
                 source = f"hole:{hole.source_type}:{hole.source_id}"
                 if distance <= radius + other_radius:
-                    reject(KEEP_OUT, source)
+                    reject(KEEP_OUT, source, hole.geom)
                 limit = math.fsum((radius, other_radius, fab.min_slot_web_mm))
                 if _web_fails(axis, other, limit, distance=distance):
-                    reject(WEB_FAIL, source)
+                    reject(WEB_FAIL, source, hole.geom)
             for i, ring in enumerate(self.outline.interiors, 1):
                 if _web_fails(axis, ring, radius + fab.min_slot_web_mm):
-                    reject(WEB_FAIL, f"board edge:interior-{i}")
+                    reject(WEB_FAIL, f"board edge:interior-{i}", ring)
             for i, (other, r) in enumerate(axes, 1):
                 limit = math.fsum((radius, r, fab.min_slot_web_mm))
                 if _web_fails(axis, other, limit):
-                    reject(WEB_FAIL, f"new-{i}/new-{len(axes) + 1}")
+                    reject(WEB_FAIL, f"new-{i}/new-{len(axes) + 1}", other)
             axes.append((axis, radius))
         if not codes:
             # Circumscribe the rounded caps so polygonization cannot hide a severed web.
@@ -347,9 +361,11 @@ class _Obstacles:
 
 
 def slot_refusal_codes(board: BoardIR, slots: Iterable[Slot], *, fab: FabProfile = FabProfile(),
-                       keep_outs: Iterable[BaseGeometry] = ()) -> tuple[str, ...]:
+                       keep_outs: Iterable[BaseGeometry] = (),
+                       isolation_refs: Iterable[str] = ()) -> tuple[str, ...]:
     """Check an entire proposed batch, including mutual webs."""
-    return tuple(sorted(_Obstacles(board, fab, keep_outs).check(tuple(slots))))
+    obstacles = _Obstacles(board, fab, keep_outs, isolation_refs=isolation_refs)
+    return tuple(sorted(obstacles.check(tuple(slots))))
 
 
 def _existing_cuts(board: BoardIR, fab: FabProfile, doc: Document | None) -> list[SlotInput]:
@@ -602,16 +618,30 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                 if slots in seen:
                     continue
                 seen.add(slots)
-                # Air cannot improve. Prune only when even this optimistic
-                # rank cannot displace the last of three passing batches.
+                codes = obstacles.check(slots)
+                # The projected span of a whole net can reach a distant component
+                # hull even when the witness crosses a clear corridor. Try one
+                # shorter, concentric cut if it still spans the required length.
+                required = pairs[index].target.thresholds.creepage.required_mm
+                if codes == {KEEP_OUT} and slot.axis.length >= 2 * required:
+                    rejected.update(codes)
+                    axis = slot.axis
+                    shorter = Slot(axis.interpolate(0.25, normalized=True).coords[0],
+                                   axis.interpolate(0.75, normalized=True).coords[0], slot.width_mm)
+                    slots = tuple(sorted((*batch.slots, shorter)))
+                    if slots in seen:
+                        continue
+                    seen.add(slots)
+                    codes = obstacles.check(slots)
+                if codes:
+                    rejected.update(codes)
+                    continue
+                # Air cannot improve. Rank the actual candidate, including any
+                # shortening, before pruning against the third passing batch.
                 if len(finalists) == _TOP_PLANS:
                     bound = _Batch.rank_key(slots, air_bound)
                     if bound >= finalists[-1].rank():
                         continue
-                codes = obstacles.check(slots)
-                if codes:
-                    rejected.update(codes)
-                    continue
                 # Every accepted expansion sees the entire board and both
                 # states, including targets that were already compliant.
                 trial = _measure(board, pairs, existing, fab, slots)
@@ -630,9 +660,20 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
             break
         beam = sorted(children, key=_Batch.beam_rank)[:BEAM_WIDTH]
     for code, count in sorted(rejected.items()):
-        sources = ", ".join(sorted(obstacles.blocked_by[code]))
+        blockers = obstacles.blocked_by[code]
+        sources = ", ".join(sorted(blockers))
         detail = f"  blocked_by={sources}" if sources else ""
-        notes.append(Diagnostic(code, f"{count} rejected batches{detail}", sources))
+        message = f"{count} rejected batches{detail}"
+        if blockers and not finalists:
+            locations = []
+            for source, geometries in sorted(blockers.items()):
+                location = dict(source=source)
+                if geometries:
+                    location["point_mm"] = list(nearest_points(*geometries)[1].coords[0])
+                locations.append(location)
+            notes.append(_Rejection(code, message, sources, locations=tuple(locations)))
+        else:
+            notes.append(Diagnostic(code, message, sources))
     if not finalists:
         notes.append(Diagnostic(SEARCH_LIMIT, "bounded search exhausted, feasibility unknown"))
         return result("REFUSED", [SEARCH_LIMIT, *sorted(rejected)])

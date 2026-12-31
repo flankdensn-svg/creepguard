@@ -33,4 +33,4 @@ def test_invalid_command():
 def test_version():
     metadata = Path(__file__).resolve().parents[1] / "pyproject.toml"
     project = tomllib.loads(metadata.read_text(encoding="utf-8"))["project"]
-    assert project["version"] == __version__ == "1.0.0"
+    assert project["version"] == __version__ == "1.1.0"

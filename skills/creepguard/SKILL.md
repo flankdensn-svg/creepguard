@@ -3,7 +3,7 @@ name: creepguard
 description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电距离和电气间隙，预演开槽、复验、生成离线报告，并在用户授权后处理写回与回滚。
 ---
 
-# CreepGuard 操作手册
+# CreepGuard 1.1.0 操作手册
 
 #嘉立创EDA AI生态热身赛
 
@@ -13,6 +13,10 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 
 - 先运行 `creepguard doctor --json`，记录依赖、原生客户端状态和 Schema 冲突。不要将探测成功当作实时 DRC 通过。
 - 运行 `creepguard inspect P --format json`。P 可为工程目录、.eprj3 文件或只读 .epro2。默认读取工程目录或归档旁的 creepguard.toml。需要时给 inspect、fix、verify、report 指定相同的 `--config C`。多板工程用 `--board UUID` 选择目标，复验时用对应回执定位。
+- 没有 TOML 时，用 `creepguard inspect --pair NET_A NET_B P --format text` 快检，可重复传 `--pair`。可选 `--pd PD1|PD2|PD3` 只改变计槽门槛。没有参数和配置时按 PD2 计槽并标记 `QUICK_AUDIT_DEFAULT_PD2`。报告真实区间、最近导体、路径和域告警。距离要求为空，退出 2，有旁路短接时退出 1。不得把快检转为写回请求。
+- 查看 `remediation` 或 HTML 的可执行修复清单，按层和 ID 核对覆铜缓存、按端点闭合板框，空气不足时给出移件建议。核对命令中的工程路径和网络名，再在副本上复验。源码环境需先将 `src` 加入 `PYTHONPATH`。
+- 核对 `barrier_scope.uncovered_edges`。若有 `PARTIAL_BARRIER_SCOPE`，明确说明局部网络对通过不代表完整隔离带通过。PCB 开槽无法增大封装本体外侧的爬电距离或电气间隙，须按器件手册单独核验。
+- 只对 `UNDERBODY_VERIFIED` 搜索体下通道。`UNDERBODY_REVIEW_REQUIRED` 和 `UNDERBODY_FORBIDDEN` 均保护凸包。具体型号且引脚完整的已声明数字隔离器、光耦默认允许搜索，系列兜底和自定义器件待复核，变压器、继电器、隔离电源、X/Y 电容默认禁止。仅依据用户核实的器件资料在 `[overrides.components.REF]` 设置 `underbody_slot`，可取 `VERIFIED`、`REVIEW_REQUIRED`、`FORBIDDEN` 或带 `UNDERBODY_` 前缀的值。
 - 检查每个网络对的规则依据、名义和最坏值。严禁跳过 `UNMEASURED`。遇到未知域、规则未核验或证据缺失，保留原因并停止写回。不得自行补签 spec_confirmed 或编造 basis。
 - 使用 `fix --format text` 时运行 `creepguard fix P --dry-run --format text`。核对最近焊盘、Top-3 候选槽方案、最坏裕量、面积、铜边余量、绕槽 ID 和移件建议。候选不足三个时按实展示。用 `creepguard fix P --dry-run` 读取完整 JSON，检查 `planId`、`diff.alternatives`、双态及反事实结果。`PLANNED` 只代表预演。归档须先由用户导出为含 `pcb/*.epcb2` 的独立工程副本。
 
@@ -20,7 +24,7 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 
 - `TRuleContext.CREEPAGE` 的 `creepageDistance` 独立换算，**1 单位 = 10 mil = 0.254 mm**，`unit` 只控制显示。PCB 坐标及父 `POUR` 轮廓每单位 1 mil = 0.0254 mm。三态规则选择器区分匹配、不匹配、未知。未知作用域可能胜出或并列时保留 `RULE_SELECTOR_UNRESOLVED`，禁止强行回退或用零值豁免。
 - 已回归版本的 `POURED.pourFill` 使用十倍尺度修正，真实缓存中有父记录的覆铜 **85/85** 对齐。孤立记录另计。越出父区或板框容差时以 `POURED_OUT_OF_PARENT` 拒写。
-- 带孔圆焊盘（含通孔）按解析外缘精确计算空气间隙，钻孔从沿面接触区扣除。继电器板规划中 Clearance 缓存减少了求解调用（**456→12**），只在铜形不变的本次规划内复用。核对 `detoured_slot_ids` 的实际绕槽归因，区分有效槽、实际绕行与窄槽桥接。
+- 带孔圆焊盘（含通孔）按解析外缘精确计算空气间隙，钻孔从沿面接触区扣除。继电器板规划中 Clearance 缓存减少了求解调用（**588→12**），只在铜形不变的本次规划内复用。核对 `detoured_slot_ids` 的实际绕槽归因，区分有效槽、实际绕行与窄槽桥接。
 
 ## 写回与复验
 
@@ -34,6 +38,7 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 | `verify --session <id>` | `creepguard verify P --receipt R.json --require-native-drc --session <id>`。先由用户打开副本并激活目标 PCB。将占位符替换为匹配路径的实际会话 ID。单传 `--session` 不触发实时 DRC。核对 `ACTIVE_PCB`、会话、完整路径、UUID 与同步状态，禁止自动切板 |
 | `verify --native-compare` | `creepguard verify P --receipt R.json --before before.json --native-compare --manifest M.json`。清单须绑定同板、前后哈希、逐对原生规则、前后 DRC 明细、重开保槽与制造核验。两份明细齐全时 `SUPPLIED_EVIDENCE` 只比较已有证据。实时后测须核对会话并追加 `--require-native-drc --session <id>`。按指南核对 `rule_diffs` 和 `diff.drc` 多重集差，禁止把探测或空差异当实测通过 |
 | 离线报告 | `creepguard report P --receipt R.json --slot-index 0 --out report.html`，用工程外新路径。写前预览省略回执。核对网络对导航、毫米网格、动态比例尺与 37 档滑杆。离线 JSON 导出只保存证明摘要，不能代替回执。报告退出码反映当前板几何 |
+| 已有 DRC 证据 | 给报告追加 `--native-manifest M.json`。匹配 `board_uuid` 与 `after_sha256` 或 `board_sha256` 后展示已有后测结果。标明记录来源。单独核对规则可比性，保留 `NATIVE_RULES_NOT_COMPARABLE` 等限制，不得将徽章描述为本次实时复验 |
 
 ## MCP
 
@@ -51,6 +56,8 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 **严禁代用户传 `confirm_write: true`。** 计划和回执标识仅在当前服务会话有效。计划过期或被消费后须重新预演。不可改用 CLI 绕过确认。
 
 ## 离线复现与结果边界
+
+外部工程复验使用 `python benchmarks/verify_all.py --real-eprj3-dir "<外部转存目录>" --json`。仅在仓库外的临时副本中对 XDS110 规划、写入、复验、报告及回滚，核对完整带拒改与另两板的修复清单。原件和证据产物不得放进 MIT 仓库。省略目录时 `goal4_local_verification=EXTERNAL_NOT_PROVIDED`，不得把外部 3 / 3 的历史记录算作本次实测。
 
 获准运行基准时，在仓库根目录执行 `python benchmarks/verify_all.py`，需要机器可读结果时追加 `--json`。脚本只读校验现有缓存，运行 doctor 探测，并在临时副本上演练合成写回、复验、报告、回滚或拒写。不得替换成用户工程。缓存缺失会标为 `UNMEASURED`，脚本仍可能退出 `0`。逐项报告，禁止据此推断全量测试或实机通过。测试总数详见最新 `pytest -q` 输出。
 

@@ -1,4 +1,4 @@
-# CreepGuard 1.0.0 · PCB 安规爬电间隙与自动开槽工具
+# CreepGuard 1.1.0 · PCB 爬电距离、电气间隙与自动开槽工具
 
 #嘉立创EDA AI生态热身赛
 
@@ -21,7 +21,7 @@ CreepGuard 读取嘉立创 EDA 工程，分别检查**沿面爬电距离（Creep
 | 最近的两个导体在哪里 | I01 把最近点定位到焊盘，例如 `J1.pad1 ↔ J2.pad1`。I06 对圆焊盘（含通孔焊盘）按解析外缘精确求空气间隙，带孔圆焊盘的沿面接触区扣除钻孔 |
 | 覆铜是否落在正确位置 | I02–I03 修正 `POURED.pourFill` 长度的十倍尺度差，有父记录的真实覆铜 **85/85** 对齐（25 + 42 + 18）。越出父 `POUR` 或板框容差时以 `POURED_OUT_OF_PARENT` 拒写 |
 | 规则能否安全选定 | I04 三态规则选择器区分匹配、不匹配、未知。未知作用域可能优先或并列时，以 `RULE_SELECTOR_UNRESOLVED` 拒写 |
-| 为什么选这条槽 | I05 比较 Top-3 候选方案的最坏裕量、槽数、面积和铜边余量。`detoured_slot_ids` 只归因于实际转折绕行的槽。I06 在继电器板单次规划中缓存 Clearance，求解调用 **456→12**，计划和反事实结果一致 |
+| 为什么选这条槽 | I05 比较 Top-3 候选方案的最坏裕量、槽数、面积和铜边余量。`detoured_slot_ids` 只归因于实际转折绕行的槽。I06 在继电器板单次规划中缓存 Clearance，求解调用 **588→12**，计划和反事实结果一致 |
 | 评委如何复核 | I07 离线 HTML 支持网络对导航、仅违例筛选、毫米网格、动态比例尺和离线 JSON 证明摘要导出 |
 | 回执副本发生冲突怎么办 | I08 用 `os.link` 独占发布回执副本，保留先创建的文件。写回和回滚在锁内核查，替换前再验临时文件 |
 
@@ -45,6 +45,30 @@ creepguard --help
 安装后可将下文的 `python -m creepguard.cli` 换成 `creepguard`。`doctor --json` 的 `checks` 列出解释器、依赖、Schema 冲突和客户端探测结果。缺客户端时预期退出 `2`，离线几何检查仍可使用。安装与 MCP 示例按当前接口编写，本轮未执行。
 
 报告从源码运行时优先读取 [仓库清单](benchmarks/real_projects/MANIFEST.json)。普通安装后在仓外运行时，报告通过 `importlib.resources` 读取随包发布的同一份清单。安装包不含原工程、缓存或基准脚本。`benchmarks/real_projects/fetch_real.py` 和 `benchmarks/verify_all.py` 均需在源码仓库根目录运行。
+
+## 免 TOML 快检与可执行修复清单
+
+`inspect --pair` 直接测量同一外层上的网络对，可重复指定。下面的命令可在源码仓库执行。
+
+```powershell
+python -m creepguard.cli inspect benchmarks/synthetic/relay_220v_control --pair AC_L GND --pair AC_N CTRL --pd PD2 --format text
+```
+
+JSON 给出空气与两态沿面的 `[L, U]` 和路径（µm）、最近导体 `source_a`、`source_b`。快检仅用 `--pd` 或配置的 `standard.pollution_degree` 解析计槽门槛，PD1 / PD2 / PD3 分别对应 0.25 / 1.00 / 1.50 mm。两者均省略时标记 `QUICK_AUDIT_DEFAULT_PD2`。即使工程已有签核值，快检的距离要求仍为 `null`，`write_allowed=false`，通常退出 `2`。确定的旁路短接仍退出 `1`。`fix` 不接受 `--pair`。
+
+检查或预演被阻断时，查看 `remediation`、文本或 HTML 的“可执行修复清单”。按覆铜 ID、层和包围盒重建缓存，按异常端点闭合板框，或按最近点和距离缺口移件。开槽无法增大空气间隙。清单中的复验命令适用于 PowerShell。只有责任人核实两项要求值和依据后，才可在 TOML 中设置 `spec_confirmed = true` 并按配置复验。
+
+### 体下开槽与隔离带范围
+
+| `underbody_policy` | 默认处理 |
+| --- | --- |
+| `UNDERBODY_VERIFIED` | 已声明、具体型号且引脚完整的数字隔离器或光耦可搜索体下通道，仍保护铜、焊盘、孔和禁区 |
+| `UNDERBODY_REVIEW_REQUIRED` | 仅匹配系列、引脚不全或自定义分组的器件保留凸包，待人工复核 |
+| `UNDERBODY_FORBIDDEN` | 变压器、继电器、隔离电源及 X/Y 电容均保留凸包 |
+
+经器件与工艺核验后，可在 `[overrides.components.U43]` 下用 `underbody_slot = "VERIFIED"` 显式指定。也接受 `REVIEW_REQUIRED`、`FORBIDDEN` 和三种带 `UNDERBODY_` 前缀的写法。该设置只控制体下通道，不能解除其他门禁。
+
+`PARTIAL_BARRIER_SCOPE` 会列出未覆盖的隔离边与网络对。**局部网络对通过不代表完整隔离带通过**。PCB 开槽仅延长板面沿面路径，无法增大隔离器件封装本体外侧爬电/电气间隙，须按具体型号的器件手册单独核验。
 
 ## 快速上手 · 在合成副本上走完闭环
 
@@ -84,6 +108,8 @@ python -m creepguard.cli report $p --receipt $r --slot-index 0 --out $html
 | 导出报告 | 本例退出 `0`，`rows=37`，`out` 为 HTML 文件路径。报告退出码反映当前板的几何状态 |
 
 ### 阅读离线 HTML
+
+用 `python -m creepguard.cli report $p --receipt $r --native-manifest $m --out $html` 可展示已有的原生 DRC 记录。`$m` 指向同板 JSON，须含当前 `board_uuid` 和 PCB 文件的 `after_sha256` 或 `board_sha256`，并提供 `after_items` 或 `drc` 后测结果。省略或绑定失配时显示 `UNMEASURED`。徽章区分违例数和逐对原生爬电规则对照，零违例仍可能是 `NATIVE_RULES_NOT_COMPARABLE`。该参数不发起实机检查，也不改变几何退出码。
 
 用浏览器打开 `$html`，允许本地 JavaScript 即可，无需 CDN。顶部显示当前板的证据类别、违例数和最坏裕量。从左侧选择网络对，在支持模拟的目标对上切换不开槽基线、槽宽模拟和最坏加工公差。沿面实线与空气虚线分别显示。勾选毫米网格，滚轮缩放看动态比例尺，拖动平移。“导出 JSON 证明摘要”会保存当前选择和证明数据，不能用作写回或回滚回执。
 
@@ -177,9 +203,12 @@ try {
 
 在仓库根目录运行 [verify_all.py](benchmarks/verify_all.py) 查看 Markdown 总览，加 `--json` 可获取结构化结果。脚本校验已有缓存、探测客户端并在临时副本上运行合成用例。缓存缺失标为 `UNMEASURED`，总览仍可能退出 `0`。损坏的缓存会导致失败。脚本不运行实机 DRC。
 
+**3 / 3** 来源于外部 GPL-3.0 工程的软件 E3 实机记录。缺省时 `goal4_local_verification=EXTERNAL_NOT_PROVIDED`。指定外部转存目录后，脚本只在仓库外的临时副本中对 XDS110 运行局部签核、规划、写回、复验、报告、逐字节回滚及完整带拒改。另两板只读检查修复清单。查看 `goal4_local_cases` 逐项核对，本地内容缺失或结果不符会退出 `1`。
+
 ```powershell
 python benchmarks/verify_all.py
 python benchmarks/verify_all.py --json
+python benchmarks/verify_all.py --real-eprj3-dir "<外部转存目录>" --json
 $env:PYTHONPATH = (Resolve-Path src).Path
 pytest -q tests/test_iter09_gemini.py
 python benchmarks/real_projects/fetch_real.py --verify-only
@@ -190,4 +219,4 @@ pytest -q tests/test_m7_e2e_benchmarks.py tests/test_cli_skeleton.py
 
 `fetch_real.py --verify-only` 只读 `cache/`，成功逐项打印 `OK`、字节数和 SHA-256，缺失或不符退出 `1`。M7 测试在缓存不全时跳过缓存校验。需要联网补齐缺失原包时，运行 `python benchmarks/real_projects/fetch_real.py`。已有文件校验失败时保留原文件。`python benchmarks/synthetic/generate_synthetic.py` 会按固定输入重新生成三套合成工程，请勿直接在样例目录中试写。
 
-本仓库使用 [MIT 许可证](LICENSE)。真实工程遵循各自许可，第三方原包只放在 Git 已忽略的缓存中。`.epro` 转换候选与许可未核实的排除项另列于清单，均不计入 G4。
+本仓库使用 [MIT 许可证](LICENSE)。解析回归的 `.epro2` 缓存由 Git 忽略。G4 的 GPL-3.0 V2 `.epro`、转存 `.eprj3`、Gerber 和证据产物均保存在 MIT 仓库外。许可未核实的排除项不计入 G4。

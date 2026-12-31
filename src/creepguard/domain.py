@@ -27,6 +27,11 @@ if TYPE_CHECKING:
     from .model import BoardIR, SchematicIR, SchPart
 
 UNKNOWN_DOMAIN = "UNKNOWN_DOMAIN"
+UNDERBODY_VERIFIED = "UNDERBODY_VERIFIED"
+UNDERBODY_REVIEW_REQUIRED = "UNDERBODY_REVIEW_REQUIRED"
+UNDERBODY_FORBIDDEN = "UNDERBODY_FORBIDDEN"
+_POLICIES = (UNDERBODY_VERIFIED, UNDERBODY_REVIEW_REQUIRED, UNDERBODY_FORBIDDEN)
+_FORBIDDEN_KINDS = {"TRANSFORMER", "RELAY", "ISOLATED_POWER", "X_CAP", "Y_CAP"}
 _CATEGORIES = {"MAINS_HV", "HIGH_DC", "SELV", "PE", "UNKNOWN"}
 _INSULATION = {"FUNCTIONAL", "BASIC", "SUPPLEMENTARY", "REINFORCED"}
 
@@ -73,6 +78,18 @@ class IsolationEdge:
     side_b_nets: tuple[str, ...]
     state: str
     evidence: str
+    underbody_slot: str = UNDERBODY_REVIEW_REQUIRED
+
+
+def _underbody_override(override: Mapping) -> str | None:
+    if "underbody_slot" not in override:
+        return None
+    value = override["underbody_slot"]
+    if isinstance(value, str):
+        policy = "UNDERBODY_" + value.removeprefix("UNDERBODY_")
+        if policy in _POLICIES:
+            return policy
+    raise ValueError(f"invalid underbody_slot {value!r}")
 
 
 def _endpoint(value: str) -> tuple[str, tuple[str, ...]]:
@@ -137,6 +154,8 @@ class CreepGuardConfig:
 
 
 def _config(data: Mapping, source: str = "explicit") -> CreepGuardConfig:
+    for override in data.get("overrides", {}).get("components", {}).values():
+        _underbody_override(override)
     domains = {}
     for name, row in data.get("domains", {}).items():
         domains[name] = row if isinstance(row, DomainDef) else DomainDef(
@@ -163,6 +182,7 @@ class DomainModel:
     unknown_nets: set[str]
     bypass_shorts: list[IsolationEdge]
     diagnostics: list[Diagnostic]
+    underbody_policy: dict[str, str] = field(default_factory=dict)
     _aliases: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def same_node(self, a: str, b: str) -> bool:
@@ -209,6 +229,7 @@ class _Relations:
         self.propagate: dict[str, set[str]] = defaultdict(set)
         self.rectify: dict[str, set[str]] = defaultdict(set)
         self.edges: list[IsolationEdge] = []
+        self.underbody_policy: dict[str, str] = {}
         self.diagnostics: list[Diagnostic] = []
 
     def wire_root(self, name: str) -> str:
@@ -228,19 +249,30 @@ class _Relations:
             self.shorts[b].add(a)
 
     def barrier(self, ref: str, kind: str, groups: list[tuple[str, ...]], evidence: str,
-                *, partial: bool = False) -> None:
+                *, partial: bool = False, concrete_package: bool = False) -> None:
         state = "COUPLED" if kind in ("TRANSFORMER", "X_CAP", "Y_CAP") else "DECLARED"
         if partial:
             state = "UNMEASURED"
-        if partial or len(groups) < 2 or not all(groups):
+        unresolved = partial or len(groups) < 2 or not all(groups)
+        if unresolved:
             self.diagnostics.append(Diagnostic("PIN_GROUPS_UNRESOLVED", f"{kind} {evidence}", ref))
+        policy = UNDERBODY_REVIEW_REQUIRED
+        if kind in _FORBIDDEN_KINDS:
+            policy = UNDERBODY_FORBIDDEN
+        elif (kind in ("DIGITAL_ISOLATOR", "OPTOCOUPLER") and state == "DECLARED"
+              and concrete_package and not unresolved):
+            policy = UNDERBODY_VERIFIED
+        # Partial symbols stay protected even when they cannot establish an edge.
+        # Multiple symbols with the same reference share the most restrictive policy.
+        if ref:
+            previous = self.underbody_policy.get(ref, policy)
+            self.underbody_policy[ref] = max(previous, policy, key=_POLICIES.index)
         # A floating contact group must not hide a short on a different pole.
         for other in groups[1:]:
             if groups[0] and other:
                 self.edges.append(IsolationEdge(ref, kind, groups[0], other, state, evidence))
 
-    def check_bypasses(self) -> list[IsolationEdge]:
-        failed = []
+    def check_bypasses(self, devices: Mapping) -> list[IsolationEdge]:
         for index, edge in enumerate(self.edges):
             if edge.device_type in ("X_CAP", "Y_CAP"):
                 continue
@@ -256,11 +288,17 @@ class _Relations:
                 reason = f"{edge.evidence}, short to {sorted(bypass)!r}"
                 failure = replace(edge, state="FAIL", evidence=reason)
                 self.edges[index] = failure
-                failed.append(failure)
+                if self.underbody_policy.get(edge.component_ref) == UNDERBODY_VERIFIED:
+                    self.underbody_policy[edge.component_ref] = UNDERBODY_REVIEW_REQUIRED
                 self.diagnostics.append(Diagnostic("BYPASS_SHORT", reason, edge.component_ref))
         # Known terminals can prove a bypass, never a complete barrier on a partial symbol.
-        self.edges = [edge for edge in self.edges if edge.state != "UNMEASURED"]
-        return failed
+        for ref, override in devices.items():
+            policy = _underbody_override(override)
+            if policy and ref in self.underbody_policy:
+                self.underbody_policy[ref] = policy
+        self.edges = [replace(e, underbody_slot=self.underbody_policy.get(
+            e.component_ref, UNDERBODY_REVIEW_REQUIRED)) for e in self.edges if e.state != "UNMEASURED"]
+        return [e for e in self.edges if e.state == "FAIL"]
 
 
 def _point(x: float, y: float) -> tuple[float, float]:
@@ -478,7 +516,10 @@ def _add_part(part: SchPart, nodes: dict, graph: _Relations, override: dict) -> 
         for ac in sides[0]:
             graph.rectify[ac].update(sides[1])
         return
-    graph.barrier(part.ref, kind, sides, f"{model}, {evidence}", partial=partial)
+    concrete = (kind == detected and bool(sizes) and sizes != _LEGACY_SIZES
+                and "pin_groups" not in override)
+    graph.barrier(part.ref, kind, sides, f"{model}, {evidence}", partial=partial,
+                  concrete_package=concrete)
 
 
 _HINTS = (
@@ -564,7 +605,7 @@ def build_domain_model(schematics: SchematicIR | Iterable[SchematicIR] = (),
         for part in page.parts:
             _add_part(part, nodes, graph, devices.get(part.ref, {}))
 
-    bypasses = graph.check_bypasses()
+    bypasses = graph.check_bypasses(devices)
     mapping = _assign_domains(graph, cfg)
     unknown = {net for net, name in mapping.items() if name == UNKNOWN_DOMAIN}
     for rule in cfg.pairs:
@@ -574,6 +615,6 @@ def build_domain_model(schematics: SchematicIR | Iterable[SchematicIR] = (),
             if missing:
                 graph.diagnostics.append(Diagnostic("PAIR_ENDPOINT_UNRESOLVED", endpoint, rule.source))
     model = DomainModel(mapping, cfg.domains, graph.edges, list(cfg.pairs), unknown,
-                        bypasses, graph.diagnostics)
+                        bypasses, graph.diagnostics, graph.underbody_policy)
     model._aliases = {net: graph.wire_root(net) for net in graph.aliases}
     return model
