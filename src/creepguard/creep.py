@@ -10,8 +10,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
-from itertools import islice, pairwise
-from math import cos, dist, fsum, inf, isfinite, nextafter, pi, sin
+from itertools import islice, pairwise, tee
+from math import cos, dist, fsum, hypot, inf, isfinite, nextafter, pi, sin
 from typing import Literal, NamedTuple
 
 import networkx as nx
@@ -30,6 +30,7 @@ from .model import XY
 
 Mode = Literal["nominal", "worst_case"]
 Edge = tuple[XY, XY]
+_Box = tuple[float, float, float, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,41 +182,88 @@ def _visible(surface: Polygon, a: XY, b: XY) -> bool:
     return surface.covers(Point(a) if a == b else LineString([a, b]))
 
 
-def _shortest_link(surface: Polygon, pairs: Iterable[Edge]) -> _Route:
+def _shortest_link(surface: Polygon, pairs: Iterable[Edge], *, limit: float = inf,
+                   limit_ref: list[float] | None = None) -> _Route:
     # Bound memory even for the Cartesian product of two copper boundaries.
-    best = _NO_PATH
+    best = _Route(limit, ())
     candidates = iter(pairs)
     while chunk := set(islice(candidates, 256)):
-        batch = sorted((edge for edge in chunk if dist(*edge) < best.length),
-                       key=lambda edge: (dist(*edge), edge))
+        batch = sorted((d, edge) for edge in chunk if (d := dist(*edge)) < best.length)
         if not batch:
             continue
-        if _visible(surface, *batch[0]):
-            best = _Route(dist(*batch[0]), batch[0])
-            continue
-        if len(batch) == 1:
-            continue
-        remaining = batch[1:]
-        for edge, ok in zip(remaining, surface.covers(linestrings(remaining))):
-            if ok:
-                best = _Route(dist(*edge), edge)
-                break
-    return best
+        length, edge = batch[0]
+        if not _visible(surface, *edge):
+            if len(batch) == 1:
+                continue
+            remaining = batch[1:]
+            visible = surface.covers(linestrings([e for _, e in remaining]))
+            for (length, edge), ok in zip(remaining, visible):
+                if ok:
+                    break
+            else:
+                continue
+        best = _Route(length, edge)
+        if limit_ref is not None:
+            limit_ref[0] = length
+    return best if best.points else _NO_PATH
 
 
-def _direct_candidates(a: list[Edge], b: list[Edge]) -> Iterator[Edge]:
+class _Part(NamedTuple):
+    geom: BaseGeometry
+    bbox: _Box
+    points: tuple[XY, ...]
+    edges: list[tuple[Edge, _Box]]
+
+
+def _parts(geom: BaseGeometry) -> Iterator[_Part]:
+    if geom.is_empty:
+        return
+    if isinstance(geom, (Point, LineString, Polygon)):
+        edges = []
+        for p, q in _edges(geom):
+            bbox = (min(p[0], q[0]), min(p[1], q[1]), max(p[0], q[0]), max(p[1], q[1]))
+            edges.append(((p, q), bbox))
+        points = tuple(dict.fromkeys(p for edge, _ in edges for p in edge))
+        yield _Part(geom, geom.bounds, points, edges)
+    else:
+        for part in geom.geoms:
+            yield from _parts(part)
+
+
+def _bboxes_dist(a: _Box, b: _Box) -> float:
+    return hypot(max(0.0, a[0] - b[2], b[0] - a[2]), max(0.0, a[1] - b[3], b[1] - a[3]))
+
+
+def _point_bbox_dist(p: XY, box: _Box) -> float:
+    return hypot(max(0.0, box[0] - p[0], p[0] - box[2]), max(0.0, box[1] - p[1], p[1] - box[3]))
+
+
+def _direct_candidates_bounded(parts_a: list[_Part], parts_b: list[_Part],
+                               bound_ref: list[float]) -> Iterator[Edge]:
     # A straight optimum has an endpoint at a segment end or is a common
     # normal of parallel segments. Sliding the latter reaches a segment end
     # or a grazing reflex vertex (represented separately in the graph).
-    for p in dict.fromkeys(p for edge in a for p in edge):
-        for edge in b:
-            yield p, _foot(p, *edge)
-    for q in dict.fromkeys(q for edge in b for q in edge):
-        for edge in a:
-            yield _foot(q, *edge), q
+    limit = nextafter(bound_ref[0], inf)
+    for a in parts_a:
+        for b in parts_b:
+            if _bboxes_dist(a.bbox, b.bbox) > limit or a.geom.distance(b.geom) > limit:
+                continue
+            for src, dst, reverse in ((a, b, False), (b, a, True)):
+                for p in src.points:
+                    if (_point_bbox_dist(p, dst.bbox) > limit
+                            or dst.geom.distance(Point(p)) > limit):
+                        continue
+                    for edge, bbox in dst.edges:
+                        if _point_bbox_dist(p, bbox) > limit:
+                            continue
+                        q = _foot(p, *edge)
+                        if dist(p, q) <= limit:
+                            yield (q, p) if reverse else (p, q)
+                            # The consumer can tighten the bound only while suspended here.
+                            limit = nextafter(bound_ref[0], inf)
 
 
-def _shadow_limits(v: XY, tangents: list[XY], edges: list[Edge]) -> Iterator[XY]:
+def _shadow_limits(v: XY, tangents: Iterable[XY], edges: list[Edge]) -> Iterator[XY]:
     # On a partially visible edge a visibility interval may end inside the
     # edge. Intersect it with the ray from v through each grazing corner w.
     for w in tangents:
@@ -232,15 +280,18 @@ def _shadow_limits(v: XY, tangents: list[XY], edges: list[Edge]) -> Iterator[XY]
                 yield a[0] + u * sx, a[1] + u * sy
 
 
-def _contact(surface: Polygon, v: XY, edges: list[Edge], tangents: list[XY]) -> _Route:
+def _contact(surface: Polygon, v: XY, edges: list[Edge], tangents: Iterable[XY], *,
+             limit: float = inf) -> _Route:
     points = {_foot(v, *edge) for edge in edges}
-    closest = min(points, key=lambda p: (dist(v, p), p))
-    if _visible(surface, v, closest):
-        return _Route(dist(v, closest), (v, closest))
+    length, closest = min((dist(v, p), p) for p in points)
+    if length > nextafter(limit, inf):
+        return _NO_PATH
+    if length < limit and _visible(surface, v, closest):
+        return _Route(length, (v, closest))
     points.update(p for edge in edges for p in edge)
     points.update(_shadow_limits(v, tangents, edges))
     points.discard(closest)
-    return _shortest_link(surface, ((v, p) for p in points))
+    return _shortest_link(surface, ((v, p) for p in points), limit=limit)
 
 
 def _dijkstra(graph: nx.Graph) -> _Route:
@@ -259,6 +310,72 @@ def _dijkstra(graph: nx.Graph) -> _Route:
     return _Route(fsum(dist(u, v) for u, v in pairwise(points)), tuple(points))
 
 
+def _bent_route(surface: Polygon, a: BaseGeometry, b: BaseGeometry,
+                edges_a: list[Edge], edges_b: list[Edge]) -> _Route:
+    vertices, walls = _corners(surface)
+    graph = nx.Graph()
+    graph.add_nodes_from(["A", "B", *vertices])
+    if walls:
+        for (u, v), ok in zip(walls, surface.covers(linestrings(walls))):
+            if ok:
+                graph.add_edge(u, v, weight=dist(u, v))
+
+    dist_a, dist_b, estimates = {}, {}, {}
+    for v in vertices:
+        point = Point(v)
+        dist_a[v], dist_b[v] = a.distance(point), b.distance(point)
+        estimates[v] = dist_a[v] + dist_b[v]
+
+    # Every route through v pays at least its two Euclidean distances. Only
+    # a feasible route can lower the upper bound, never an estimate.
+    bound = inf
+    contacts = {}
+    for v in sorted(vertices, key=estimates.get):
+        ceiling = nextafter(bound, inf)
+        if estimates[v] > ceiling:
+            break
+        # Both contacts can reuse the full set of grazing corners. Enumerate
+        # them only if a nearest projection is blocked by the surface.
+        tangents_a, tangents_b = tee(
+            w for w, (u, z) in vertices.items()
+            if w != v and _turn(v, w, u) * _turn(v, w, z) >= 0)
+        # Bound each contact independently. Even a visible A link can be
+        # longer than reaching v via another corner from a different A pad.
+        link_a = _contact(surface, v, edges_a, tangents_a, limit=nextafter(ceiling - dist_b[v], inf))
+        link_b = _contact(surface, v, edges_b, tangents_b, limit=nextafter(ceiling - dist_a[v], inf))
+        contacts[v] = link_a, link_b
+        if link_a.points and link_b.points:
+            bound = min(bound, link_a.length + link_b.length)
+
+    # Preserve ring order for Dijkstra's tie breaking, including symmetric cuts.
+    for v in vertices:
+        if v in contacts:
+            for terminal, link in zip(("A", "B"), contacts[v]):
+                if link.points:
+                    graph.add_edge(terminal, v, weight=link.length, point=link.points[1])
+
+    best = _dijkstra(graph)
+    ceiling = nextafter(min(bound, best.length), inf)
+    graph.remove_nodes_from(v for v in vertices if estimates[v] > ceiling)
+    keep = [v for v in vertices if v in graph]
+    for i, u in enumerate(keep):
+        candidates = []
+        for v in keep[i + 1:]:
+            if graph.has_edge(u, v):
+                continue
+            length = dist(u, v)
+            # A path using this segment must also reach its two ends in
+            # one of the two orientations. Keep the full surface for covers.
+            if (length <= ceiling
+                    and min(dist_a[u] + dist_b[v], dist_a[v] + dist_b[u]) + length <= ceiling):
+                candidates.append((u, v))
+        if candidates:
+            for (_, v), ok in zip(candidates, surface.covers(linestrings(candidates))):
+                if ok:
+                    graph.add_edge(u, v, weight=dist(u, v))
+    return min(best, _dijkstra(graph))
+
+
 def _geodesic(surface: Polygon, a: BaseGeometry, b: BaseGeometry) -> _Route:
     prepare(surface)
     p, q = nearest_points(a, b)
@@ -267,43 +384,14 @@ def _geodesic(surface: Polygon, a: BaseGeometry, b: BaseGeometry) -> _Route:
         # The Euclidean lower bound is attained.
         return _Route(dist(start, end), (start, end))
 
-    edges_a, edges_b = list(_edges(a)), list(_edges(b))
-    direct = _shortest_link(surface, _direct_candidates(edges_a, edges_b))
-    vertices, walls = _corners(surface)
-    graph = nx.Graph()
-    graph.add_nodes_from(["A", "B", *vertices])
-    estimates = {}
-    for v in vertices:
-        point = Point(v)
-        estimates[v] = a.distance(point) + b.distance(point)
-        if estimates[v] > nextafter(direct.length, inf):
-            continue
-        # A grazing line has both incident walls on the same side. The full
-        # covers test still applies to every candidate, including tangencies.
-        tangents = [w for w, (u, z) in vertices.items()
-                    if w != v and _turn(v, w, u) * _turn(v, w, z) >= 0]
-        for terminal, edges in (("A", edges_a), ("B", edges_b)):
-            link = _contact(surface, v, edges, tangents)
-            if link.points:
-                graph.add_edge(terminal, v, weight=link.length, point=link.points[1])
-
-    # Cheap feasible paths around individual walls give a first upper bound.
-    # Keep the full surface for every covers predicate, even after pruning.
-    for u, v in walls:
-        if _visible(surface, u, v):
-            graph.add_edge(u, v, weight=dist(u, v))
-    best = min(direct, _dijkstra(graph))
-    graph.remove_nodes_from(v for v in vertices if estimates[v] > nextafter(best.length, inf))
-    keep = [v for v in vertices if v in graph]
-    for i, u in enumerate(keep):
-        others = [v for v in keep[i + 1:] if not graph.has_edge(u, v)]
-        if others:
-            # Vectorized S_valid.covers(LineString([u, v])) for each pair.
-            visible = surface.covers(linestrings([(u, v) for v in others]))
-            for v, ok in zip(others, visible):
-                if ok:
-                    graph.add_edge(u, v, weight=dist(u, v))
-    return min(best, _dijkstra(graph))
+    parts_a, parts_b = list(_parts(a)), list(_parts(b))
+    edges_a = [edge for part in parts_a for edge, _ in part.edges]
+    edges_b = [edge for part in parts_b for edge, _ in part.edges]
+    bent = _bent_route(surface, a, b, edges_a, edges_b)
+    bound = [bent.length]
+    direct = _shortest_link(surface, _direct_candidates_bounded(parts_a, parts_b, bound),
+                            limit=bent.length, limit_ref=bound)
+    return min(bent, direct)
 
 
 def _solve(outline: BaseGeometry, a: BaseGeometry, b: BaseGeometry,

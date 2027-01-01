@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from itertools import pairwise
@@ -671,7 +671,8 @@ def _trim_batch(batch: _Batch, board: BoardIR, pairs: list[_Pair], existing: lis
 def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, board_sha256: str,
              fab: FabProfile = FabProfile(), keep_outs: Iterable[BaseGeometry] = (),
              document: Document | None = None, isolation_refs: Iterable[str] = (),
-             profile: PlanProfile = "max_margin") -> FixPlan:
+             profile: PlanProfile = "max_margin",
+             progress: Callable[[str], None] | None = None) -> FixPlan:
     """Return a preview or a validated plan, never modify the board or the source."""
     if profile not in PLAN_PROFILES:
         raise ValueError(f"unknown plan profile: {profile}")
@@ -687,6 +688,8 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
     def result(status: str, codes=(), *, chosen=None, suggestions=(), comparisons=(),
                alternatives=()) -> FixPlan:
         slots = chosen.slots if chosen else ()
+        if progress is not None:
+            progress(f"规划完成（{status}）")
         return FixPlan(compute_plan_id(board_sha256, board.board_uuid, slots, rules), board_sha256,
                        status, slots, before.worst, chosen.nominal if chosen else (),
                        chosen.worst if chosen else (), tuple(comparisons), tuple(dict.fromkeys(codes)),
@@ -737,6 +740,8 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
     obstacles = _Obstacles(board, fab, keep_outs, existing, isolation_refs)
     if obstacles.blocks:
         return result("REFUSED", sorted(obstacles.blocks))
+    if progress is not None:
+        progress(f"测量开槽前的基准距离，共 {len(pairs)} 个目标")
     before = _measure(board, pairs, existing, fab, ())
     if before.passed:
         return result("NO_CHANGE", chosen=before)
@@ -757,7 +762,9 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
     seen = set()
     beam = [before]
     finalists = []
-    for _ in range(MAX_SLOTS):
+    for layer in range(1, MAX_SLOTS + 1):
+        if progress is not None:
+            progress(f"搜索候选槽，第 {layer}/{MAX_SLOTS} 层")
         children = []
         for batch in beam:
             index = min((i for i, check in enumerate(batch.worst)
@@ -833,6 +840,8 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
         notes.append(Diagnostic(SEARCH_LIMIT, "bounded search exhausted, feasibility unknown"))
         return result("REFUSED", [SEARCH_LIMIT, *sorted(rejected)])
     if profile != "max_margin":
+        if progress is not None:
+            progress(f"按 {profile} 策略缩减候选槽")
         unique = {batch.slots: batch for batch in finalists}
         for batch in finalists:
             floor = 0.0 if profile == "min_cut" else min(0.25, max(0.0, min(batch.margins)))

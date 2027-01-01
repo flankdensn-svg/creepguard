@@ -6,10 +6,12 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import shutil
 import stat
 import sys
-from collections.abc import Sequence
+import tomllib
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module, resources
 from itertools import combinations
@@ -135,14 +137,15 @@ class Assessment:
                       project_sha256=self.project.sha256, board_sha256=self.sha,
                       project_kind=self.project.project_kind, config_sha256=self.config_sha)
 
-    def plan(self, *, profile: PlanProfile = "max_margin") -> FixPlan | None:
+    def plan(self, *, profile: PlanProfile = "max_margin",
+             progress: Callable[[str], None] | None = None) -> FixPlan | None:
         from .plan import plan_fix
 
         if self.blocks:
             return None
         return plan_fix(self.board, self.targets, board_sha256=self.sha,
                         fab=self.fab, document=self.doc,
-                        isolation_refs=self.isolation_refs, profile=profile)
+                        isolation_refs=self.isolation_refs, profile=profile, progress=progress)
 
     def check_snapshot(self):
         from .reader import _local_sources, _tree_hash
@@ -191,11 +194,13 @@ def _targets(board, domains, cfg, blocks):
         if not faces:
             blocks.append("CROSS_LAYER_UNSUPPORTED")
         for rule in rules:
-            matched.add(rule)
+            # An unresolved category changes the rule's state and basis in
+            # rules_for(), but does not mean the conductors were absent.
+            matched.add((rule.a, rule.b))
             threshold = resolve_pair_thresholds(rule, cfg.standard, native_mm)
             for layer in sorted(faces):
                 targets.append((PairTarget(a, b, threshold, layer), rule.spec_confirmed))
-    if any(rule not in matched for rule in cfg.pairs):
+    if any((rule.a, rule.b) not in matched for rule in cfg.pairs):
         blocks.append("MISSING_CONDUCTOR")
     return targets
 
@@ -311,14 +316,10 @@ def _measure(board, targets, doc, fab, codes, *, cuts=None):
     return findings, details
 
 
-def assess(project, config=None, board=None, *, quick_pairs=None, quick_pd=None) -> Assessment:
-    from .domain import CreepGuardConfig, build_domain_model, load_creepguard_config
-    from .fab import FabProfile
-    from .model import build_boards, build_schematics
-    from .plan import _board_blocks
+def _load_board(path: Path, board: str | None) -> tuple[LoadedProject, BoardIR]:
+    from .model import build_boards
     from .reader import load_project
 
-    path = Path(project).absolute()
     loaded = load_project(path)
     boards = build_boards(loaded)
     if board is not None:
@@ -326,7 +327,152 @@ def assess(project, config=None, board=None, *, quick_pairs=None, quick_pd=None)
     if len(boards) != 1:
         raise OperationError("AMBIGUOUS_BOARD" if boards else "BOARD_NOT_FOUND",
                              "请用 --board 指定唯一 PCB 的 UUID 或标题")
-    pcb, = boards
+    return loaded, boards[0]
+
+
+def _draft_groups(domains: DomainModel, nets: set[str]):
+    """Join overlapping sides before naming domains or deduplicating pairs."""
+    from networkx.utils import UnionFind
+
+    sides = UnionFind()
+    barriers = []
+    for edge in domains.edges:
+        a = [n for n in edge.side_a_nets if n.strip()]
+        b = [n for n in edge.side_b_nets if n.strip()]
+        if a and b:
+            sides.union(*a)
+            sides.union(*b)
+            barriers.append((edge, a[0], b[0]))
+
+    names, groups, pairs = {}, {}, {}
+    for i, (edge, a, b) in enumerate(barriers, 1):
+        ref = re.sub(r"[^a-z0-9_]+", "_", edge.component_ref.lower()).strip("_")
+        for side, root in (("a", sides[a]), ("b", sides[b])):
+            if root in names:
+                continue
+            name = f"{ref}_side_{side}"
+            if not ref or name in groups:
+                name = f"side_{side}_{i}"
+            names[root] = name
+            groups[name] = []
+        left, right = names[sides[a]], names[sides[b]]
+        if left != right:
+            key = (right, left) if (right, left) in pairs else (left, right)
+            pairs.setdefault(key, []).append(edge)
+
+    if not groups:
+        groups = {"primary": [], "secondary": []}
+    for net in sorted(nets):
+        if net.strip():
+            name = names.get(sides[net], "other_nets")
+            groups.setdefault(name, []).append(net)
+    return groups, pairs
+
+
+def _draft_toml(domains: DomainModel, nets: set[str]) -> tuple[str, int]:
+    from .domain import _config
+
+    def quote(value):
+        # JSON basic strings are also TOML strings after escaping ASCII DEL.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+    groups, pairs = _draft_groups(domains, nets)
+    lines = [
+        "# CreepGuard 配置草稿，尚未签核。请逐项核对隔离两侧的网络、工作电压和适用安规标准。",
+        "# 请填写爬电距离、电气间隙和签核依据。确认无误后再将各对的 spec_confirmed 改为 true，",
+        "# 先运行 creepguard fix --dry-run 检查方案，再决定是否执行 creepguard fix --apply。",
+        "",
+        "[standard]",
+        "pollution_degree = 2",
+        '# edition = "2020"  # 请按项目采用的标准版本核对',
+        "",
+        "[fab]",
+        "slot_width_tol_mm = 0.2",
+        "# position_err_mm = 0.0  # 请向板厂确认槽位偏差上限（mm）",
+        "",
+        "# 按器件引脚分组，未推断电压类别。请核对每个域并将 UNKNOWN 改为 SELV、MAINS_HV、HIGH_DC 或 PE。",
+    ]
+    if not domains.edges:
+        lines.append("# 未识别到隔离器件。请手动划分 primary 和 secondary，并补充 [[pairs]]。")
+    for name, members in groups.items():
+        if name == "other_nets":
+            lines.append("# 以下网络尚未分组。请逐个移入合适的域，必要时新建域，避免重复。")
+        lines.extend([f"[domains.{name}]", 'category = "UNKNOWN"'])
+        row = f"nets = {quote(members)}"
+        if len(row) <= 96:
+            lines.append(row)
+        else:
+            lines.append("nets = [")
+            lines.extend(f"    {quote(net)}," for net in members)
+            lines.append("]")
+        lines.append("")
+    for (a, b), edges in pairs.items():
+        for edge in edges:
+            lines.append(f"# component_ref = {quote(edge.component_ref)}  device_type = {edge.device_type}"
+                         f"  underbody_policy = {edge.underbody_slot}")
+        lines.extend([
+            "[[pairs]]",
+            f'a = "domain:{a}"',
+            f'b = "domain:{b}"',
+            'insulation = "BASIC"  # 按需改为 FUNCTIONAL / SUPPLEMENTARY / REINFORCED',
+            "spec_confirmed = false",
+            'basis = "DRAFT_FROM_INIT: 请依据适用安规标准核对电压与距离要求后再将 spec_confirmed 改为 true"',
+            "# rms_v = ...  # 按实际工况填写 rms_v、peak_v、dc_v 或 impulse_v",
+            "# required_creepage_mm = ...",
+            "# required_clearance_mm = ...",
+            '# clearance_basis = "..."',
+            "",
+        ])
+    text = "\n".join(lines)
+    config = _config(tomllib.loads(text))
+    if len(config.pairs) != len(pairs) or any(p.spec_confirmed is not False for p in config.pairs):
+        raise OperationError("INVALID_DRAFT")
+    return text, len(pairs)
+
+
+def _init(args):
+    from .domain import CreepGuardConfig, build_domain_model
+    from .model import build_schematics
+
+    loaded, pcb = _load_board(args.project.absolute(), args.board)
+    domains = build_domain_model(build_schematics(loaded), CreepGuardConfig(), board=pcb)
+    nets = set(domains.net_to_domain)
+    # Include declared PCB nets with no copper yet on this board.
+    for row in loaded.documents[pcb.board_uuid].records.values():
+        net = row.data.get("netName")
+        if row.type == "NET":
+            key = row.key
+            net = key[1] if len(key) > 1 else row.data.get("netName", row.normalized_id)
+        elif row.type == "PAD_NET":
+            net = row.data.get("padNet")
+        elif row.type == "FOOTPRINT_NET":
+            net = row.data.get("net", net)
+        if isinstance(net, str) and net:
+            nets.add(net)
+    text, count = _draft_toml(domains, nets)
+    out = args.out
+    if out is not None:
+        _output_path(out, args.project, draft=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with out.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(text)
+        except FileExistsError as exc:
+            raise OperationError("CONFIG_EXISTS", f"配置文件已存在，未覆盖 {out}") from exc
+    return result("UNMEASURED", ["DRAFT_CONFIG_UNCONFIRMED"], status="DRAFT", exit_code=0,
+                  board_uuid=pcb.board_uuid, title=pcb.title, out=str(out) if out else None,
+                  edge_count=len(domains.edges), pair_count=count,
+                  underbody_policy=dict(sorted(domains.underbody_policy.items())), config_toml=text)
+
+
+def assess(project, config=None, board=None, *, quick_pairs=None, quick_pd=None) -> Assessment:
+    from .domain import CreepGuardConfig, build_domain_model, load_creepguard_config
+    from .fab import FabProfile
+    from .model import build_schematics
+    from .plan import _board_blocks
+
+    path = Path(project).absolute()
+    loaded, pcb = _load_board(path, board)
     doc = loaded.documents[pcb.board_uuid]
     name = doc.segments[-1].source
     source = project_root(path) / name if loaded.project_kind == "eprj3" else None
@@ -785,14 +931,21 @@ def _slider(a, plan, proof, index, existing):
     return payload, {"finding": target_index, "slot_id": slot_id, "fixed_outlines": fixed}
 
 
-def _output_path(path, project, config=None, receipt=None):
+def _output_path(path, project, config=None, receipt=None, *, draft=False):
     out = Path(path)
-    protected = [Path(project), config_file(Path(project), config)]
+    protected = [Path(project)]
+    forbidden = {".epro2", ".eprj3", ".epcb2", ".esch2", ".evar", ".ecfg", ".bak"}
+    if draft:
+        forbidden.add(".epro")
+        if ":" in out.name or out.name.endswith((".", " ")) or any(p.is_symlink() for p in out.parents):
+            raise OperationError("UNSAFE_OUTPUT")
+    else:
+        forbidden.add(".toml")
+        protected.append(config_file(Path(project), config))
     if receipt:
         protected.append(Path(receipt))
     if (out.is_symlink() or out.resolve() in {p.resolve() for p in protected}
-            or out.suffix.lower() in {".epro2", ".eprj3", ".epcb2", ".esch2", ".evar",
-                                      ".ecfg", ".bak", ".toml"} or out.is_dir()
+            or out.suffix.lower() in forbidden or out.is_dir()
             or (out.exists() and out.stat().st_nlink > 1)):
         raise OperationError("UNSAFE_OUTPUT")
     return out
@@ -926,9 +1079,14 @@ def _fix(args):
     if args.apply:
         _writable_project(args.project)
     a = assess(args.project, args.config, args.board)
-    plan = a.plan(profile=args.profile)
+    progress = None
+    if args.format == "text" and sys.stderr.isatty():
+        progress = lambda msg: print(f"[CreepGuard] {msg}", file=sys.stderr, flush=True)
+    plan = a.plan(profile=args.profile, progress=progress)
     sensitivity = None
     if args.offset_stress is not None and plan and plan.slots:
+        if progress is not None:
+            progress("正在进行槽位偏移压力测试")
         sensitivity = analyze_slot_position_sensitivity(
             a.board, a.targets, plan.slots, fab=a.fab, offset_mm=args.offset_stress,
             document=a.doc, isolation_refs=a.isolation_refs)
@@ -1106,6 +1264,11 @@ def _fab_lines(fab):
 def _format_text(response, command, assessment=None, plan=None):
     lines = []
     status = response["status"]
+    if command == "init" and status == "DRAFT":
+        if response["out"] is None:
+            return response["config_toml"].rstrip("\n")
+        return (f"已写入草稿 {response['out']}，识别到 {response['edge_count']} 条隔离边，"
+                f"生成 {response['pair_count']} 对规则，尚未签核（spec_confirmed = false）。")
     if assessment is not None and command in ("inspect", "verify"):
         lines.extend(_inspection_lines(assessment.display_findings))
         status = f"status={status}"
@@ -1167,6 +1330,7 @@ def _parser():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("doctor", "检查运行环境和原生客户端"),
+        ("init", "只读识别隔离器件，生成待核对的 creepguard.toml 草稿"),
         ("prepare", "只读检查板框和覆铜缓存，可在全新工程副本中重建覆铜"),
         ("inspect", "只读检查隔离距离"),
         ("fix", "规划开槽修复，默认只预演"),
@@ -1181,14 +1345,16 @@ def _parser():
             sub.add_argument("project", type=Path)
         if name in ("prepare", "inspect", "fix", "verify", "report", "serve"):
             sub.add_argument("--config", type=Path)
-        if name in ("prepare", "inspect", "fix", "verify"):
+        if name in ("init", "prepare", "inspect", "fix", "verify"):
             sub.add_argument("--format", choices=("json", "text"), default="json")
-        if name in ("prepare", "inspect", "fix", "report", "serve"):
+        if name in ("init", "prepare", "inspect", "fix", "report", "serve"):
             sub.add_argument("--board")
         if name in ("fix", "verify", "rollback", "report"):
             sub.add_argument("--receipt", type=Path, required=name == "rollback")
         if name == "doctor":
             sub.add_argument("--json", action="store_true")
+        elif name == "init":
+            sub.add_argument("--out", type=Path, help="新配置文件路径，已有文件不会被覆盖")
         elif name == "prepare":
             sub.add_argument("--out-dir", type=Path, help="源工程外尚不存在的副本目录")
             sub.add_argument("--rebuild-pours", action="store_true",
@@ -1280,6 +1446,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "doctor":
             response = doctor()
+        elif args.command == "init":
+            response = _init(args)
         elif args.command == "prepare":
             response = _prepare(args)
         elif args.command == "inspect":

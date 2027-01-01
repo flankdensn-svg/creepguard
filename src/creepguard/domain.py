@@ -31,7 +31,7 @@ UNDERBODY_VERIFIED = "UNDERBODY_VERIFIED"
 UNDERBODY_REVIEW_REQUIRED = "UNDERBODY_REVIEW_REQUIRED"
 UNDERBODY_FORBIDDEN = "UNDERBODY_FORBIDDEN"
 _POLICIES = (UNDERBODY_VERIFIED, UNDERBODY_REVIEW_REQUIRED, UNDERBODY_FORBIDDEN)
-_FORBIDDEN_KINDS = {"TRANSFORMER", "RELAY", "ISOLATED_POWER", "X_CAP", "Y_CAP"}
+_FORBIDDEN_KINDS = {"TRANSFORMER", "RELAY", "ISOLATED_POWER", "ISOLATED_SENSOR", "X_CAP", "Y_CAP"}
 _CATEGORIES = {"MAINS_HV", "HIGH_DC", "SELV", "PE", "UNKNOWN"}
 _INSULATION = {"FUNCTIONAL", "BASIC", "SUPPLEMENTARY", "REINFORCED"}
 
@@ -204,7 +204,15 @@ class DomainModel:
         def matches(endpoint: str, net: str) -> bool:
             kind, names = _endpoint(endpoint)
             if kind == "domain":
-                return self.net_to_domain.get(net) in names
+                assigned = self.net_to_domain.get(net)
+                if assigned in names:
+                    return True
+                if assigned == UNKNOWN_DOMAIN and not rule.spec_confirmed:
+                    # Exact draft membership can identify a pair for inspection.
+                    # Its voltage category stays unresolved and blocked below.
+                    group = self.domains.get(names[0])
+                    return group is not None and group.category == "UNKNOWN" and net in group.nets
+                return False
             return any(self.same_node(net, name) for name in names)
 
         if self.same_node(a, b):
@@ -362,6 +370,7 @@ _PACKAGE_MODELS = (
     # Keep the existing DIGITAL_ISOLATOR edge type for isolated gate drivers.
     (r"UCC21520|Si8233|NSI6602", "DIGITAL_ISOLATOR", (16,)),
     (r"B0505S|B1205S|HLK-?PM01", "ISOLATED_POWER", (4,)),
+    (r"NSM201[56]|ACS712|ACS724|TMCS1100", "ISOLATED_SENSOR", (8, 16)),
     # Preserve family recognition for parts without a more specific entry.
     (r"(?:PC817|EL817|TLP|MOC)\d*", "OPTOCOUPLER", _LEGACY_SIZES),
     (r"(?:ISO77|ISO15|ISO16|ADuM|SI86|UCC21)\d*", "DIGITAL_ISOLATOR", _LEGACY_SIZES),
