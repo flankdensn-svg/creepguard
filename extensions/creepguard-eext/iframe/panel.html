@@ -10,6 +10,7 @@ body { margin:0; color:#152e39; background:#eef3f4; font:14px/1.5 system-ui,"Mic
        overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
 header { position:sticky; top:0; z-index:1; padding:12px 18px; background:#102d38; color:white }
 .row,nav { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.row[hidden] { display:none }
 .grow { flex:1; min-width:120px }
 header strong { color:#7fe5ce; font-size:16px }
 #pcb { color:#d1e7ed; font-size:13px }
@@ -29,6 +30,7 @@ h2 { font-size:15px; margin:0 }
 p { margin:6px 0 0 }
 .muted,small { color:#526c78; font-size:13px }
 .actions { margin-top:10px }
+#stress { width:15em }
 #notice { margin:0 2px 10px; color:#225563 }
 #notice.error { color:#ab2036 }
 #warnings { color:#865000; font-weight:600 }
@@ -36,6 +38,10 @@ p { margin:6px 0 0 }
 #metrics div { padding:8px; background:#f2f6f8; border-radius:6px }
 #metrics b,#metrics small { display:block }
 .PASS { color:#007452 } .FAIL { color:#b22136 } .UNMEASURED { color:#945500 }
+.analysis { margin-top:12px; padding-top:10px; border-top:1px solid #dce6ea }
+.analysis p { padding:6px 9px; background:#f2f6f8; border-radius:5px }
+.analysis .PASS { background:#e2f7ef } .analysis .FAIL { background:#ffebeb }
+.analysis small { display:block; margin-top:6px }
 #steps { padding-left:20px; margin:6px 0 0 }
 #steps:empty { display:none }
 details { margin-top:12px; padding-top:10px; border-top:1px solid #dce6ea; color:#435d68 }
@@ -59,7 +65,7 @@ summary { cursor:pointer; font-weight:600 }
     </nav>
     <div id="import">
       <input type="file" id="file" accept=".json" aria-label="选择 CreepGuard JSON">
-      <p class="muted">支持 inspect、fix --dry-run 或 HTML 导出的 creepguard-evidence.json。文件只在本窗口解析。</p>
+      <p class="muted">支持 prepare、inspect、fix --dry-run 或 HTML 导出的 creepguard-evidence.json。文件只在本窗口解析。</p>
     </div>
     <div id="service" hidden>
       <div class="row">
@@ -69,10 +75,19 @@ summary { cursor:pointer; font-weight:600 }
       </div>
       <div class="row actions">
         <button class="primary" id="inspect">运行只读检查</button>
+        <button id="prepare">检查覆铜/板框就绪</button>
         <select id="pd" aria-label="快检污染等级">
           <option value="">配置 / 默认 PD2</option><option>PD1</option><option>PD2</option><option>PD3</option>
         </select>
         <button id="quick">读取选中两导体并实时快检</button>
+      </div>
+      <div class="row actions">
+        <select id="profile" aria-label="开槽优化策略">
+          <option value="max_margin">最大裕量</option>
+          <option value="balanced">均衡减槽</option>
+          <option value="min_cut">最小切削</option>
+        </select>
+        <input id="stress" type="number" step="0.05" min="0" max="5" placeholder="偏移压测 mm (如 0.20)" aria-label="偏移压测 mm">
         <button id="preview">预演开槽方案（只读）</button>
       </div>
       <p class="muted">仅连接本机 127.0.0.1。计算依据为保存到磁盘的 PCB，快检只发送网络名和污染等级。</p>
@@ -81,6 +96,7 @@ summary { cursor:pointer; font-weight:600 }
   <p id="notice" role="status" aria-live="polite">导入报告或连接服务，核对 PCB 后即可定位。</p>
   <section id="result" hidden>
     <div class="row"><h2 class="grow" id="summary"></h2><small id="origin"></small></div>
+    <p id="readiness" hidden></p>
     <p id="warnings"></p>
     <div id="paths">
       <div class="row actions">
@@ -93,16 +109,18 @@ summary { cursor:pointer; font-weight:600 }
       <p class="muted">空气为蓝色。爬电按状态着色，红色为失败，绿色为通过，黄色为未测。区间与要求均为 mm。</p>
     </div>
     <p class="muted" id="empty">没有可显示的同层网络对，请核对规则和修复清单。</p>
-    <div class="row actions">
+    <div class="row actions" id="slotRow">
       <select class="grow" id="slots" aria-label="候选槽列表"></select>
       <button id="slot" disabled>预览候选槽</button>
     </div>
+    <div class="analysis" id="sensitivity" role="status" hidden></div>
+    <div class="analysis" id="alternatives" hidden></div>
     <div class="row actions">
       <select class="grow" id="items" aria-label="修复清单"></select>
       <button id="locate" disabled>定位修复清单坐标</button>
     </div>
     <ol id="steps"></ol>
-    <details open>
+    <details id="limits" open>
       <summary>隔离带与封装边界</summary>
       <p id="coverage"></p><p id="policy"></p><p id="boundary"></p>
     </details>
@@ -151,7 +169,7 @@ summary { cursor:pointer; font-weight:600 }
         $("block").textContent = match.ok ? "" : match.code + " · "
             + (match.code === "BOARD_MISMATCH" ? "报告与当前 PCB 不同" : "缺少当前 PCB 或报告 UUID")
             + "，禁止打标。报告 UUID 为 " + (report?.board_uuid || "未知");
-        $("clear").disabled = busy || !editor?.removeIndicatorMarkers;
+        $("clear").disabled = busy || !match.ok || !editor?.removeIndicatorMarkers;
         $("quick").disabled = busy || !host()?.pcb_SelectControl?.getAllSelectedPrimitives;
         const f = current();
         $("highlight").disabled = disabled || !(list(f?.air?.pathU).length || list(f?.[$("mode").value]?.pathU).length);
@@ -189,10 +207,57 @@ summary { cursor:pointer; font-weight:600 }
         for (const step of list(remedy()?.steps)) $("steps").append(node("li", step));
         gate();
     }
+    // The planner reports mm and mm² directly, unlike the paths in µm.
+    const decimal = v => Number.isFinite(v) ? v.toFixed(v && Math.abs(v) < 0.001 ? 6 : 3) : "—";
+    function showAlternatives(diff) {
+        const box = $("alternatives"), choices = list(diff?.alternatives).filter(Boolean);
+        box.replaceChildren();
+        box.hidden = !choices.length;
+        if (box.hidden) return;
+        box.append(node("h2", "方案对比摘要 · " + (diff.rules_snapshot?.profile || "max_margin")));
+        for (const a of choices) {
+            const row = node("p", "");
+            row.append(node("b", "#" + a.rank + (a.selected ? " 已选" : "") + " · " + a.slot_count + " 槽"),
+                node("span", "　总长 " + decimal(a.total_length_mm) + " mm · 面积 " + decimal(a.total_area_mm2) + " mm²"),
+                node("small", "最坏最小裕量 " + decimal(a.min_worst_margin_mm) + " mm · 最小铜距裕量 "
+                    + decimal(a.min_copper_margin_mm) + " mm"));
+            box.append(row);
+        }
+        box.append(node("small", "min_cut / balanced 优化切削量，不代表板件机械刚度认证。"));
+    }
+    function showSensitivity(s) {
+        const box = $("sensitivity");
+        box.replaceChildren();
+        box.hidden = !s;
+        if (!s) return;
+        const passed = s.all_probes_passed === true;
+        const collapsed = list(s.collapsed_directions).join("、");
+        const badge = node("p", "");
+        badge.className = passed ? "PASS" : "FAIL";
+        badge.append(node("b", passed ? "PASS · 四向通过" : "FAIL · " + (collapsed ? "失效方向 " + collapsed : "有方向未通过")));
+        box.append(node("h2", "偏移敏感性预警 · " + decimal(s.offset_mm) + " mm"), badge);
+        if (typeof s.baseline_passed === "boolean") {
+            box.append(node("small", "原位 " + (s.baseline_passed ? "PASS" : "FAIL")
+                + " · 最小裕量 " + decimal(s.baseline_min_margin_mm) + " mm"));
+        }
+        const bound = (v, round) => Number.isFinite(v) ? mm(round(v * 1000)) : "—";
+        for (const p of list(s.probes).filter(Boolean)) {
+            const row = node("p", ""), state = p.passed === true ? "PASS" : "FAIL";
+            const label = node("b", p.direction + " " + state);
+            label.className = state;
+            row.append(label, node("span", "　最坏爬电 [" + bound(p.worst_creepage_lower_mm, Math.floor)
+                + ", " + bound(p.worst_creepage_upper_mm, Math.ceil) + "] mm"),
+                node("small", "最小裕量 " + decimal(p.min_margin_mm) + " mm · 障碍 "
+                    + (list(p.obstacle_codes).join("、") || "无")));
+            box.append(row);
+        }
+        box.append(node("small", s.disclaimer || "离散四向压测不等同于连续全方向最坏证明。"));
+    }
     function display(data, origin) {
+        const preparing = Array.isArray(data?.missing_pours) || typeof data?.ready === "boolean";
         if (!data || (data.units && data.units !== "um") ||
-                ![data.display_findings, data.findings, data.diff?.slots, data.remediation].some(Array.isArray)) {
-            throw new Error("无法识别报告。请导入 CreepGuard 检查、预演或证据 JSON。");
+                !(preparing || [data.display_findings, data.findings, data.diff?.slots, data.remediation].some(Array.isArray))) {
+            throw new Error("无法识别报告。请导入 CreepGuard 就绪、检查、预演或证据 JSON。");
         }
         if (data.diff?.board_uuid && data.board_uuid && data.diff.board_uuid !== data.board_uuid) {
             throw new Error("BOARD_MISMATCH · 预演与报告的板号冲突。");
@@ -202,8 +267,18 @@ summary { cursor:pointer; font-weight:600 }
         slots = list(data.diff?.slots ?? data.candidate_slots).filter(s => buildSlotMarkers(s).length);
         items = list(data.remediation).filter(Boolean);
         $("origin").textContent = origin;
-        $("summary").textContent = (data.title || "PCB") + " · " + (data.status || "UNMEASURED")
+        $("summary").textContent = (data.title || "PCB") + " · " + (data.status || (data.ready ? "READY" : "UNMEASURED"))
             + (data.geometry_before ? "（当前板 " + data.geometry_before + "，未写回）" : "");
+        $("readiness").hidden = !preparing;
+        $("slotRow").hidden = $("limits").hidden = preparing;
+        if (preparing) {
+            const outline = data.outline_valid === true ? "有效" : data.outline_valid === false ? "异常" : "未知";
+            const missing = Array.isArray(data.missing_pours) ? data.missing_pours.length : "未知";
+            $("readiness").textContent = (data.ready === true ? "已就绪" : "未就绪") + " · 板框 " + outline
+                + " · 缺失覆铜缓存 " + missing + "　仅检查几何输入，不代表隔离距离通过。";
+        }
+        showAlternatives(data.diff);
+        showSensitivity(data.sensitivity);
         const scope = data.barrier_scope || {};
         const codes = new Set([...list(data.codes), scope.code, ...items.map(i => i.code)].filter(Boolean));
         const warnings = [Array.from(codes).join(" · ")];
@@ -218,11 +293,14 @@ summary { cursor:pointer; font-weight:600 }
             (Object.entries(data.underbody_policy || {}).map(([k, v]) => k + " " + v).join("，") || "报告未列出器件策略");
         $("boundary").textContent = data.package_boundary || "开槽仅影响板面沿面路径。封装本体爬电距离与电气间隙须按器件手册单独核验。";
         $("paths").hidden = !findings.length;
-        $("empty").hidden = !!findings.length;
+        $("empty").hidden = preparing || !!findings.length;
         options("pairs", findings, (f, i) => (i + 1) + " · " + list(f.air.pair).join(" ↔ ")
             + " · L" + f.layer + " · " + f.state, "暂无网络对");
         options("slots", slots, (s, i) => "候选槽 " + (i + 1) + " · 宽 " + s.width_mm.toFixed(3) + " mm", "报告未提供候选槽");
         options("items", items, i => i.code + " · " + i.summary, "暂无修复项");
+        if (preparing && items.length) {
+            $("items").selectedIndex = Math.max(0, items.findIndex(i => i.code === "MISSING_POURED_CACHE"));
+        }
         showPair();
         showSteps();
         $("result").hidden = false;
@@ -244,7 +322,7 @@ summary { cursor:pointer; font-weight:600 }
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error === "UNAUTHORIZED" ? "Token 无效，请核对启动行。" : data.error || "请求失败");
-        if (data.read_only !== true) throw new Error("服务未声明只读，已拒绝结果。");
+        if (data.read_only !== true || data.write_allowed === true) throw new Error("服务未声明只读，已拒绝结果。");
         return data;
     }
 
@@ -276,7 +354,7 @@ summary { cursor:pointer; font-weight:600 }
         return async () => {
             if (busy) return;
             busy = true;
-            const inputs = document.querySelectorAll("input, nav button, #service button, #refresh");
+            const inputs = document.querySelectorAll("input, nav button, #service button, #service select, #refresh");
             inputs.forEach(el => { el.disabled = true; });
             gate();
             say("正在读取…");
@@ -315,14 +393,21 @@ summary { cursor:pointer; font-weight:600 }
         await refresh();
         say("已连接 · " + report.version + " · " + report.title + " · " + report.board_uuid + " · 只读");
     });
-    async function run(route, body) {
+    async function run(route, body, origin = "本机只读服务") {
         reset();
         const data = await request(route, body);
         await refresh();
-        display(data, "本机只读服务");
+        display(data, origin);
     }
     $("inspect").onclick = task(() => run("inspect", {}));
-    $("preview").onclick = task(() => run("plan-preview", {}));
+    $("prepare").onclick = task(() => run("prepare", {}, "本地只读服务 · 就绪检查"));
+    $("preview").onclick = task(() => {
+        const profile = $("profile").value, stress = $("stress").value.trim();
+        if ($("stress").validity?.badInput || (stress && !(Number(stress) > 0 && Number(stress) <= 5))) {
+            throw new Error("偏移压测须大于 0 且不超过 5 mm，留空可跳过。");
+        }
+        return run("plan-preview", {profile, ...(stress ? {offset_stress: Number(stress)} : {})});
+    });
     $("url").oninput = $("token").oninput = () => {
         reset();
         say("地址或令牌已更新，请重新连接校验。");
@@ -347,6 +432,8 @@ summary { cursor:pointer; font-weight:600 }
     $("slot").onclick = task(() => draw([[buildSlotMarkers(slot()), colors.slot, 2]]));
     $("locate").onclick = task(() => draw([[buildRemediationMarkers(remedy()), colors.item, 3]]));
     $("clear").onclick = task(async () => {
+        const match = await refresh();
+        if (!match.ok) throw new Error(match.code + " · 已停止清除，请核对 PCB。");
         if (await host().dmt_EditorControl.removeIndicatorMarkers() === false) throw new Error("请先激活目标画布。");
         say("已清除当前画布的指示标记。");
     });

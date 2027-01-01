@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import __version__, cli
+from .plan import PLAN_PROFILES, analyze_slot_position_sensitivity
 from .report import PACKAGE_BOUNDARY
 
 _METHODS = {
     "/api/health": "GET",
     "/api/inspect": "POST",
     "/api/inspect-pair": "POST",
+    "/api/prepare": "POST",
     "/api/plan-preview": "POST",
 }
 _MAX_BODY = 64 * 1024
@@ -29,7 +32,7 @@ class _Bridge(ThreadingHTTPServer):
         # Resolve a title (or an implicit selection) only once. Never follow a
         # different PCB that happens to acquire the same title after startup.
         self.board_uuid = initial.board.board_uuid
-        self.health = dict(ok=True, version=__version__, read_only=True,
+        self.health = dict(ok=True, version=__version__, read_only=True, write_allowed=False,
                            board_uuid=self.board_uuid, title=initial.board.title,
                            project_kind=initial.project.project_kind)
         self.token = token
@@ -46,8 +49,18 @@ class _Bridge(ThreadingHTTPServer):
         a = cli.assess(self.project, self.config, self.board_uuid, **options)
         if a.board.board_uuid != self.board_uuid:
             raise cli.OperationError("BOARD_MISMATCH")
-        if route == "/api/plan-preview":
-            payload = cli.preview(a, a.plan())
+        if route == "/api/prepare":
+            payload = cli._readiness(a)
+        elif route == "/api/plan-preview":
+            profile = body.get("profile") or "max_margin"
+            plan = a.plan(profile=profile)
+            if body.get("offset_stress") is not None and plan and plan.slots:
+                sensitivity = analyze_slot_position_sensitivity(
+                    a.board, a.targets, plan.slots, fab=a.fab, offset_mm=float(body["offset_stress"]),
+                    document=a.doc, isolation_refs=a.isolation_refs)
+                payload = cli.preview(a, plan, sensitivity=sensitivity)
+            else:
+                payload = cli.preview(a, plan)
         else:
             payload = a.inspection()
             payload.update(display_findings=a.display_findings, package_boundary=PACKAGE_BOUNDARY)
@@ -63,6 +76,13 @@ class _Bridge(ThreadingHTTPServer):
 def _valid_body(route, body):
     if not isinstance(body, dict):
         return False
+    if route == "/api/plan-preview":
+        profile, offset = body.get("profile"), body.get("offset_stress")
+        # Bound integers before conversion to float, even for very large JSON numbers.
+        return (body.keys() <= {"profile", "offset_stress"}
+                and (profile is None or profile in PLAN_PROFILES)
+                and (offset is None or (type(offset) in (int, float)
+                                        and 0 < offset <= 5.0 and math.isfinite(offset))))
     if route != "/api/inspect-pair":
         return not body
     a, b = body.get("net_a"), body.get("net_b")
@@ -121,7 +141,7 @@ class _Handler(BaseHTTPRequestHandler):
         size = int(digits)
         try:
             raw = self.rfile.read(size)
-            body = json.loads(raw.decode("utf-8")) if raw else {}
+            body = json.loads(raw.decode("utf-8")) if raw or self.path == "/api/prepare" else {}
             if len(raw) != size or not _valid_body(self.path, body):
                 raise ValueError
         except (ValueError, RecursionError):

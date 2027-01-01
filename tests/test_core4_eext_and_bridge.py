@@ -14,7 +14,7 @@ from zipfile import ZipFile
 import pytest
 
 from creepguard import __version__, bridge, cli, native
-from test_batch1_quick_audit_and_remediation import _part, _schematic
+from test_batch1_quick_audit_and_remediation import _part, _row, _schematic
 from test_cli_mcp_html import _embedded, project_at, snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +82,8 @@ def test_binding_and_tokens():
 
 def test_health_auth_and_preflight(server):
     for token in (None, "wrong"):
-        for path, method in (("health", "GET"), ("inspect", "POST"), ("apply", "DELETE")):
+        for path, method in (("health", "GET"), ("inspect", "POST"), ("prepare", "POST"),
+                             ("plan-preview", "POST"), ("apply", "DELETE")):
             assert request(server, path, method, token=token, status=401) == {"error": "UNAUTHORIZED"}
     headers = request(server, "inspect-pair", "OPTIONS", token=None, status=204)
     assert "X-CreepGuard-Token" in headers["Access-Control-Allow-Headers"]
@@ -133,7 +134,35 @@ def test_preview_is_read_only(server):
     assert plan["status"] == "PLANNED" and plan["geometry_before"] == "FAIL"
     assert plan["board_uuid"] == UUID and plan["diff"]["slots"][0]["width_mm"] == 1.2
     assert plan["display_findings"] and plan["read_only"] and not plan["write_allowed"]
+    assert "sensitivity" not in plan
     assert snapshot(RELAY) == before
+
+
+def test_prepare_is_read_only(server):
+    data = request(server, "prepare", body={})
+    assert data["board_uuid"] == UUID and data["read_only"] is True and data["write_allowed"] is False
+    assert data["ready"] is data["outline_valid"] is True and data["missing_pours"] == []
+    assert data["geometry"] == "FAIL"  # readiness alone says nothing about isolation
+    request(server, "prepare", "GET", status=405)
+    for body in (b"", b"null", [], {"rebuild_pours": True}, {"session": "other"}, {"profile": None}):
+        request(server, "prepare", body=body, status=400)
+
+
+def test_preview_profiles_and_offset_stress(server):
+    data = request(server, "plan-preview", body={"profile": "min_cut", "offset_stress": 0.20})
+    assert data["read_only"] is True and data["write_allowed"] is False
+    assert data["diff"]["rules_snapshot"]["profile"] == "min_cut"
+    assert data["diff"]["alternatives"][0]["selected"] is True
+    assert data["sensitivity"]["offset_mm"] == 0.20
+    assert [p["direction"] for p in data["sensitivity"]["probes"]] == [
+        "axial+", "axial-", "lateral+", "lateral-"]
+    for profile in ("", "unknown", True, ["balanced"]):
+        request(server, "plan-preview", body={"profile": profile}, status=400)
+    for value in (0, -0.1, 6.0, True, "0.2", float("nan"), float("inf"), 10**400, {}):
+        request(server, "plan-preview", body={"offset_stress": value}, status=400)
+    for body in ({"profile": None, "offset_stress": None}, {"offset_stress": 5},
+                 {"profile": "balanced"}, {"profile": "max_margin", "offset_stress": 0.05}):
+        assert bridge._valid_body("/api/plan-preview", body)
 
 
 def test_only_allowed_routes_methods_and_fields(server):
@@ -144,7 +173,9 @@ def test_only_allowed_routes_methods_and_fields(server):
     request(server, "health", status=405)
     for field in ("project", "config", "board", "path", "apply", "confirm_write"):
         request(server, "inspect", body={field: "other"}, status=400)
+        request(server, "prepare", body={field: "other"}, status=400)
         request(server, "plan-preview", body={field: "other"}, status=400)
+        request(server, "plan-preview", body={"profile": "balanced", field: None}, status=400)
         request(server, "inspect-pair", body={**PAIR, field: "other"}, status=400)
     for value in (None, [], b"{", b"\xff", {}, dict(PAIR, pd="PD4"), dict(PAIR, net_b="AC_L"),
                   dict(PAIR, net_b=42), dict(PAIR, net_a="  ")):
@@ -197,7 +228,7 @@ def test_package_is_deterministic_and_complete(package, tmp_path):
         panel = z.read("iframe/panel.html").decode()
         assert "<script src=" not in panel
         for html in (panel, (EXT / "iframe/panel.html").read_text(encoding="utf-8")):
-            assert not re.search(r"innerHTML\s*=|https?://(?!127\.0\.0\.1:)|@import|<link\b", html, re.I)
+            assert not re.search(r"innerHTML|https?://(?!127\.0\.0\.1:)|@import|<link\b", html, re.I)
 
 
 def run_node(script, *args):
@@ -273,26 +304,33 @@ assert.ok(h.buildPairCommand("a'b","GND").includes("'a''b'"));
 
 def test_packaged_panel_offline_formats_and_live_board_guard(package, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(native, "find_lceda_pro", lambda: None)
-    project, _, _ = project_at(tmp_path / "pcb-project", net="</script><img src=x>")
+    project, source, _ = project_at(tmp_path / "pcb-project", net="</script><img src=x>")
     assert cli.main(["inspect", str(project)]) == 1
     inspection = json.loads(capsys.readouterr().out)
     assert cli.main(["fix", str(project), "--dry-run"]) == 0
     preview = json.loads(capsys.readouterr().out)
     report = tmp_path / "board.html"
     assert cli.main(["report", str(project), "--out", str(report)]) == 1
+    capsys.readouterr()
     # Mirror the offline export, which omits the board layers and repair text.
     evidence = _embedded(report.read_text(encoding="utf-8"), "summary-data")
     del evidence["layers"], evidence["repair_lines"]
     evidence.update(units="um", slots=[])
     assert inspection["board_uuid"] == preview["board_uuid"] == evidence["board_uuid"] == "b"
     assert evidence["candidate_slots"] == preview["diff"]["slots"]
+    assert cli.main(["fix", str(project), "--dry-run", "--profile", "min_cut", "--offset-stress", "0.20"]) == 0
+    stressed = json.loads(capsys.readouterr().out)
+    with source.open("a", encoding="utf-8") as stream:
+        stream.write("\n" + _row("POUR", "zone", layerId=2, netName="GND", path=[["R", 100, 300, 200, 100, 0, 0]]))
+    assert cli.main(["prepare", str(project)]) == 2
+    readiness = json.loads(capsys.readouterr().out)
     fixture = tmp_path / "reports.json"
-    fixture.write_text(json.dumps([inspection, preview, evidence]), encoding="utf-8")
+    fixture.write_text(json.dumps([inspection, preview, evidence, stressed, readiness]), encoding="utf-8")
     with ZipFile(package) as z:
         panel = z.extract("iframe/panel.html", tmp_path)
     run_node(r"""
 const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:assert/strict");
-const [inspect, plan, evidence] = JSON.parse(fs.readFileSync(process.argv[2]));
+const [inspect, plan, evidence, stressed, readiness] = JSON.parse(fs.readFileSync(process.argv[2]));
 const html = fs.readFileSync(process.argv[3], "utf8");
 const elements = {}, calls = [], requests = [];
 function element() {
@@ -301,14 +339,16 @@ function element() {
 }
 for (const [,id] of html.matchAll(/ id="([^"]+)"/g)) elements[id] = element();
 const el = id => elements[id];
+const text = node => [node.textContent, ...node.children.map(text)].join("");
 const document = {getElementById:el, createElement:element, querySelectorAll:() => []};
 el("mode").value = "worst";
 const window = {};
 Object.defineProperty(window, "parent", {get:() => {throw Error("cross-origin");}});
-let uuid = "b", changeDuringDraw = false;
+let uuid = "b", changeDuringDraw = false, cleared = 0;
 async function fetch(url, options) {
     requests.push({url,options});
-    const data = url.endsWith("/health") ? {board_uuid:"b"} : inspect;
+    const data = url.endsWith("/health") ? {board_uuid:"b"} : url.endsWith("/prepare") ? readiness
+        : url.endsWith("/plan-preview") ? (JSON.parse(options.body).offset_stress ? stressed : plan) : inspect;
     return {ok:true, json:async () => ({...data,read_only:true})};
 }
 const ctx = vm.createContext({window,document,fetch,console});
@@ -330,7 +370,7 @@ async function load(data) {
                 if (changeDuringDraw) uuid = "other";
                 return true;
             },
-            removeIndicatorMarkers:async () => true
+            removeIndicatorMarkers:async () => { cleared++; return true; }
         },
         pcb_SelectControl:{getAllSelectedPrimitives:async () =>
             ["AC_L","GND"].map(net => ({getState_Net:() => net}))}
@@ -360,6 +400,8 @@ async function load(data) {
     assert.equal(calls.length,4); // no second marker call on the new board
     assert.ok(el("highlight").disabled);
     assert.match(el("block").textContent,/BOARD_MISMATCH/);
+    await el("clear").onclick();
+    assert.equal(cleared,0);
     assert.equal(requests.length,0);
     el("online").onclick();
     el("token").value = "local-test";
@@ -378,5 +420,64 @@ async function load(data) {
     assert.deepEqual(JSON.parse(options.body),{net_a:"AC_L",net_b:"GND",pd:"PD2"});
     assert.equal(options.headers["X-CreepGuard-Token"],"local-test");
     assert.equal(options.redirect,"error");
+    changeDuringDraw = false;
+    el("profile").value = "min_cut";
+    for (const invalid of ["0","-0.1","6","NaN","Infinity"]) {
+        el("stress").value = invalid;
+        await el("preview").onclick();
+        assert.match(el("notice").textContent,/偏移压测/);
+    }
+    assert.equal(requests.length,3);
+    el("stress").value = "0.20";
+    await el("preview").onclick();
+    assert.ok(requests[3].url.endsWith("/api/plan-preview"));
+    assert.equal(requests[3].options.method,"POST");
+    assert.deepEqual(JSON.parse(requests[3].options.body),{profile:"min_cut",offset_stress:0.2});
+    const alt = el("alternatives"), alert = el("sensitivity");
+    assert.ok(!alt.hidden && !alert.hidden);
+    assert.match(text(alt),/#1 已选.*1 槽.*总长.*面积.*最坏最小裕量.*最小铜距裕量.*#2.*机械刚度/);
+    const best = stressed.diff.alternatives[0], stress = stressed.sensitivity;
+    for (const key of ["total_length_mm","total_area_mm2","min_worst_margin_mm","min_copper_margin_mm"])
+        assert.ok(text(alt).includes(best[key].toFixed(3)));
+    assert.equal(alert.children[1].className,"FAIL");
+    assert.match(text(alert),/0\.200 mm.*FAIL.*失效方向 axial\+.*最坏爬电.*最小裕量.*障碍/);
+    for (const probe of stress.probes)
+        assert.ok(text(alert).includes(probe.direction + (probe.passed ? " PASS" : " FAIL")));
+    assert.ok(text(alert).includes(stress.disclaimer));
+    el("stress").value = "";
+    el("profile").value = "max_margin";
+    await el("preview").onclick();
+    assert.deepEqual(JSON.parse(requests[4].options.body),{profile:"max_margin"});
+    assert.ok(alert.hidden && !alt.hidden);
+    await el("prepare").onclick();
+    assert.ok(requests[5].url.endsWith("/api/prepare"));
+    assert.equal(requests[5].options.method,"POST");
+    assert.deepEqual(JSON.parse(requests[5].options.body),{});
+    assert.equal(el("origin").textContent,"本地只读服务 · 就绪检查");
+    assert.ok(alert.hidden && alt.hidden && el("paths").hidden && el("empty").hidden);
+    assert.match(el("readiness").textContent,/未就绪.*板框 有效.*缺失覆铜缓存 1/);
+    assert.match(text(el("items")),/MISSING_POURED_CACHE/);
+    assert.ok(!el("locate").disabled && el("steps").children.length);
+    await el("locate").onclick();
+    assert.equal(calls[4][0][0].type,"rectangle");
+    assert.deepEqual(["left","bottom","right","top"].map(k => Math.round(calls[4][0][0][k])),[100,200,300,300]);
+    await el("clear").onclick();
+    assert.equal(cleared,1);
+    await load(readiness);
+    assert.ok(!el("readiness").hidden && !el("locate").disabled);
+    uuid = "other";
+    await el("locate").onclick();
+    assert.equal(calls.length,5);
+    assert.match(el("block").textContent,/BOARD_MISMATCH/);
+    await load({board_uuid:"b",ready:true,outline_valid:true,missing_pours:[]});
+    assert.match(el("readiness").textContent,/已就绪/);
+    assert.ok(el("locate").disabled);
+    await load(stressed);
+    assert.ok(el("readiness").hidden && !alert.hidden && !alt.hidden);
+    const passing = stress.probes.find(p => p.passed);
+    await load({...plan,sensitivity:{...stress,all_probes_passed:true,collapsed_directions:[],
+        probes:stress.probes.map(p => ({...passing,direction:p.direction}))}});
+    assert.equal(alert.children[1].className,"PASS");
+    assert.doesNotMatch(text(alert),/失效方向/);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """, fixture, panel)

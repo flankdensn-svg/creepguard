@@ -1,4 +1,4 @@
-# CreepGuard 1.1.0 · Batch 1 验收与历史回归记录
+# CreepGuard 1.1.0 · Batch B 验收与历史回归记录
 
 #嘉立创EDA AI生态热身赛
 
@@ -14,9 +14,49 @@
 
 [离线总览脚本](benchmarks/verify_all.py) · [实机对照指南](docs/NATIVE_COMPARE_GUIDE.md) · [三分钟演示分镜](docs/DEMO_SCRIPT.md) · [操作手册](skills/creepguard/SKILL.md)
 
-2027-01-02 本地运行 `pytest -q`，**451 项通过，368.80 秒**（原有 437 项及第 8 条新增 14 项）。下列历史批次、定向回归及脚本演练分别记录，不累加为全量测试数。
+## 2027-01-02 · Batch B 本地验收
+
+本批次核对只读 HTTP 服务、打包后的面板、合成展台和配置草稿。全量测试包含定向测试，历史批次单独记录。未重新操作真实工程、执行客户端 DRC 或导出 Gerber。
+
+- **全量回归**　`pytest -q` 实测 **`478 passed in 466.09s`**，无失败、无跳过。上批 473 项，本批新增 5 项。
+- **定向回归**　`49 passed in 93.29s`。含只读 HTTP、Node VM 宿主、滑杆交互、干净目录重建和 `init` 回归。
+- **交付包**　`dist/creepguard-companion-1.1.0.eext` 共 19,245 字节，SHA-256 为 `ed1d5f37a55eabad48cfb0adca4600b98290c3155e6f9ff07faeab4ea97999a1`。重复构建字节相同，ZIP 内六项均通过完整性校验。
+- **离线总览**　`python benchmarks/verify_all.py --json` 退出 0。三套合成用例均符合预期，三份既有解析缓存通过完整性检查。未提供外部转存目录（`EXTERNAL_NOT_PROVIDED`），客户端探测为 `UNMEASURED / CLI_EXIT_ERROR`。面板和滑杆交互通过 Node VM 验证，本批次未做浏览器目视复核。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path src).Path
+python scripts/build_eext.py
+python scripts/build_pages.py
+pytest -q tests/test_core4_eext_and_bridge.py tests/test_pages_showcase.py tests/test_polish_speed_and_init.py
+pytest -q
+python benchmarks/verify_all.py --json
+git diff --check
+```
+
+| 对象 | 可复核结果 |
+| --- | --- |
+| [只读服务与伴生面板](tests/test_core4_eext_and_bridge.py) | `POST /api/prepare` 仅接受 `{}`。合成继电器板输入就绪，几何仍为 `FAIL`。`POST /api/plan-preview` 仅允许可选的 `profile` 和 `offset_stress`。`min_cut` 配合 0.20 mm 返回策略快照、`diff.alternatives` 和四向 `sensitivity`。Node VM 用真实合成 JSON 验证失效提示、离线导入、缺缓存包围盒和切板阻断 |
+| [免安装交互展台](docs/index.html) | 五页均为 `SYNTHETIC(E1/E2)`，原生状态 `NOT_RUN`。独立目录重建与发布文件逐字节一致。逐页复算内联脚本 SHA-256 并核对 CSP，检查无外部资源、无真实板标识。首页仅沿用公开来源与汇总数据 |
+| [第五页 · 偏移敏感性](docs/demo/offset_sensitivity.html) | 圆焊盘间空气保持 6.000 mm。轴向 −0.30 至 +0.30 mm 共 13 档。最坏槽宽下原位 [8.180, 8.204] mm 通过，±0.20 mm 均降至 [7.932, 7.951] mm 失败。`position_err_mm = 0.20` 的保守核心区间约 [7.915, 7.930] mm。独立方焊盘例中 `max_margin`、`balanced`、`min_cut` 分别有 0、2、3 个失效方向 |
+| [配置草稿与搜索回归](tests/test_polish_speed_and_init.py) | `creepguard init P --format text` 仅预览，`--out NEW.toml` 独占新文件。草稿每个配对均为 `spec_confirmed = false`，无默认签核距离。`DRAFT / 0` 仍为 `UNMEASURED`。NSM2015 的 8、16 引脚用例均识别为 `ISOLATED_SENSOR`，默认 `UNDERBODY_FORBIDDEN`。精确路径与穷举可见图对照 |
+
+`差分采样.eprj3` 在[筛选台账](benchmarks/real_projects/SCREENING_LEDGER.md)列出的 NSM2015 型号缺口现已补齐。识别器件不会修复原板的 `MISSING_OUTLINE`，也不增加 G4 实机计数。
+
+### XDS110 · 精确测地线搜索加速记录
+
+以下是外部真板同一工况的既有只读预演计时。逐策略对比，优化前后 `planId` 一致。表内只列前 12 位，耗时仅适用于该次测试环境。
+
+| 策略 | 优化前 → 优化后 | 加速 | `planId` 前缀 |
+| --- | ---: | ---: | --- |
+| `max_margin` | 193.87 → 27.06 s | 7.16× | `f8dea0aede4c` |
+| `balanced` | 333.39 → 52.22 s | 6.38× | `f5a38b452014` |
+| `min_cut` | 242.34 → 50.33 s | 4.81× | `46603da4576e` |
+
+最坏槽宽的原位区间 [8.1748, 8.1794] mm 在演示中四舍五入为 [8.175, 8.179] mm。检查报告把两端向外取整至 [8174, 8180] µm，两种显示使用同一未舍入判定。`--offset-stress` 离散四向压测不等同于连续全方向最坏证明。`min_cut` / `balanced` 不代表机械刚度认证。软件 E3 不含实物 E4 验证，不构成 IEC 安规认证。
 
 ## 1.1.0 · 第 8 条进阶算法（离线合成验证）
+
+该批次当时运行 `pytest -q`，451 项通过，368.80 秒（原有 437 项及第 8 条新增 14 项）。
 
 [新增回归](tests/test_item8_advanced_algorithms.py)与 `test_geodesic.py`、`test_iter05_gemini.py`、`test_iter06_codex.py`、`test_m5_plan_write_native.py` 合跑 **108 项通过，97.51 秒**。继电器默认方案 ID 不变，空气间隙求解仍为 **588 → 12**。以下仅为软件几何结果，不涉及实物加工、计量或 IEC 认证。
 
@@ -52,9 +92,10 @@ python -m creepguard.cli serve benchmarks/synthetic/relay_220v_control
 
 | 核对项 | 验收条件 |
 | --- | --- |
-| 连通性 | `creepguard serve` 默认监听 `127.0.0.1:18765`，单工程、单板。除 OPTIONS 外校验 `X-CreepGuard-Token`。缺失或错误返回 401，超过 64 KiB 返回 413。拒绝更换路径、写入路由和不支持的方法 |
+| 连通性 | `creepguard serve` 仅绑定 `127.0.0.1`，默认端口 18765，单工程、单板。除 OPTIONS 外校验 `X-CreepGuard-Token`。缺失或错误返回 401，超过 64 KiB 返回 413。未知字段、非法策略、布尔或字符串偏移、非有限数及超出 (0, 5] mm 的偏移均返回 400。结果声明 `read_only=true`、`write_allowed=false` |
 | 检查 | `GET /api/health` 只读且板号匹配。`POST /api/inspect` 给出 12 条测量记录，继电器板为 `FAIL / 1`。`POST /api/inspect-pair` 对 AC_L 与 GND 按 PD2 快检，空气区间覆盖 4200 µm，保留 `UNKNOWN_DOMAIN` 和 `PARTIAL_BARRIER_SCOPE`，禁止写入，退出 2 |
-| 预演 | `POST /api/plan-preview` 返回 `PLANNED`，当前板仍为 `FAIL`，候选槽宽 1.2 mm。工程目录前后逐文件比对，内容和文件集合一致 |
+| 就绪 | `POST /api/prepare` 仅执行 `creepguard prepare` 的只读部分。面板可定位 `MISSING_POURED_CACHE` 的 `bounds_mm`。不提供重建、保存或切换工程接口 |
+| 预演 | `POST /api/plan-preview` 传 `{}` 时默认 `max_margin`，当前板仍为 `FAIL`，候选槽宽 1.2 mm。面板可选 `balanced` 或 `min_cut`，有候选槽且指定偏移时显示四向压力测试。工程目录前后逐文件比对，内容和文件集合一致 |
 | 安装包 | 重复打包字节一致。固定 ZIP 时间戳、正斜杠路径、128×128 PNG、四个菜单函数。Node VM 验证 µm 与 mm 分别换成 mil、颜色透明度 255、定位缩放、错板及无板号阻断 |
 
 **2026-12-31 本地复验**　定向 21 项通过，全量 416 项通过（原有 406 项和核心 4 新增 10 项），I06 仍为 `clearance 588 -> 12`。默认构建和 `--regen-logo` 重建均为 17,561 字节，SHA-256 为 `29583cc982ad9690804f6daadbad66c16492084698cc6fc2505359bfe6af7331`。无头 Chrome 用打包面板和模拟的 EDA 接口连接真实本机服务，完成跨域校验、选区快检与两次标记调用。合成工程逐文件比对一致。

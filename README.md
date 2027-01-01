@@ -12,7 +12,9 @@ CreepGuard 读取嘉立创 EDA 工程，分别检查**沿面爬电距离（Creep
 | [SYNTHETIC(E1/E2)](benchmarks/synthetic/) | 3 套合成隔离工程。继电器板在副本上完成开槽、复验、报告和回滚，反激与 PoE/BMS 两板按预期拒写 |
 | 实机原生 DRC 与 G4 | **已在 `JLCEDA Pro V4.1.148` 实机完成 3 / 3 块真实 GPL-3.0 隔离 `.eprj3` 对照（E3 级，非 E4 物理打样）**。`XDS110_高速隔离版` 已打通**真板自动开槽闭环**（`1.600 mm` 槽，`L1` 沿面 `6.382→8.312~8.319 mm` 名义 / `8.174~8.180 mm` 最坏 `PASS`，重开保留 `layer12Count=1`，`format.validate` `323→323 delta=0`，`checkDetailed()` 零回归，真实 `Gerber_BoardOutlineLayer.GKO` 精确验槽，逐字节回滚 `RESTORED`）；`XDS110` 完整带拒改反例（`CLEARANCE_FAIL`）、`IPT60R028G7半桥模块`（`failed/39`、`MISSING_POURED_CACHE`）与 `辅助电源`（`failed/38`、`MISSING_OUTLINE/MISSING_POURED_CACHE`）均诚实拒改且原件未变。三板原生 `RULE.CREEPAGE` 规则数为 `0`（`NATIVE_RULES_NOT_COMPARABLE`） |
 
-测试总数详见最新 `pytest -q` 输出。合成板用于验证软件行为，不能据此认定实物符合安规或直接投产。
+**先试偏移，再看方案。** [第五个交互演示 · 槽位偏移敏感性](docs/demo/offset_sensitivity.html)用 13 档合成数据复现一个容易漏看的问题。名义槽宽下，槽沿长轴移动 0.20 mm 后仍通过。把加工缩宽也计入，爬电距离就从约 [8.180, 8.204] mm 降到 [7.932, 7.951] mm，低于 8.00 mm 要求。页面下方另用方焊盘比较三种策略。运行 `python scripts/build_pages.py` 可重建全部五个离线演示。
+
+测试总数见[最新验收记录](ACCEPTANCE.md)。合成例限 E1/E2，真实工程的软件 E3 记录不含实物 E4 验证，不构成 IEC 安规认证。
 
 ## I01–I08 工程亮点
 
@@ -46,11 +48,27 @@ creepguard --help
 
 报告从源码运行时优先读取 [仓库清单](benchmarks/real_projects/MANIFEST.json)。普通安装后在仓外运行时，报告通过 `importlib.resources` 读取随包发布的同一份清单。安装包不含原工程、缓存或基准脚本。`benchmarks/real_projects/fetch_real.py` 和 `benchmarks/verify_all.py` 均需在源码仓库根目录运行。
 
+## 从新工程开始 · `creepguard init` 和 `creepguard prepare`
+
+先看隔离器件和待核对的网络分组，再检查板框与覆铜。以下命令使用仓库内的合成工程，草稿单独保存到新文件。
+
+```powershell
+$sample = "benchmarks/synthetic/relay_220v_control"
+python -m creepguard.cli init $sample --format text
+$draft = Join-Path ([IO.Path]::GetTempPath()) ("creepguard-" + [guid]::NewGuid() + ".toml")
+python -m creepguard.cli init $sample --out $draft
+python -m creepguard.cli prepare $sample --format text
+```
+
+- `init` 按原理图和 PCB 网络生成 TOML 草稿，多板可加 `--board`。默认 JSON 返回 `DRAFT`、`config_toml` 和 `DRAFT_CONFIG_UNCONFIRMED`。仅 `--out` 会创建新文件，已有路径返回 `CONFIG_EXISTS`。各域初始为 `UNKNOWN`，每个配对始终以 `spec_confirmed = false` 起草，距离和依据须由责任人核实。草稿生成成功时几何仍为 `UNMEASURED`。
+- `差分采样.eprj3` 中的 NSM2015 可识别为 `ISOLATED_SENSOR`，默认 `UNDERBODY_FORBIDDEN`。核对两侧引脚和器件手册，识别成功也不能豁免缺失板框或允许体下开槽。
+- `prepare` 默认只读。`ready=true` 只表示板框与覆铜输入就绪。缺缓存时按 `missing_pours` 找到层、网络和包围盒。需要重建时，CLI 的 `--rebuild-pours` 仅操作源工程外的全新 `--out-dir` 副本，须核对副本的 `--session`、路径、板号和保存后磁盘内容。重建操作不通过面板提供。
+
 ## 在 PCB 画布上只读定位
 
 在仓库根目录运行 `python scripts/build_eext.py`，即可生成 [CreepGuard 伴生扩展](extensions/creepguard-eext/README.md)。打包只用 Python 标准库，有 Node.js 时自动检查脚本语法。在嘉立创 EDA 专业版「扩展管理器」中导入 `dist/creepguard-companion-1.1.0.eext` 并启用，激活目标 PCB，选择「CreepGuard → 打开隔离检查面板...」。
 
-- **离线导入**　选择 `inspect --out inspect.json`、`fix --dry-run` 的 UTF-8 JSON，或本地 HTML 报告导出的 `creepguard-evidence.json`。文件在面板内解析。缺少板 UUID 的旧报告可阅读，需重新导出才能打标。
+- **离线导入**　选择 `prepare`、`inspect --out inspect.json`、`fix --dry-run` 的 UTF-8 JSON，或本地 HTML 报告导出的 `creepguard-evidence.json`。文件在面板内解析。缺少板 UUID 的旧报告可阅读，需重新导出才能打标。
 - **本地服务**　运行 `creepguard serve <project> [--config <toml>] [--board <UUID或标题>] [--port 18765]`。以下源码示例只读取合成继电器板。
 
 ```powershell
@@ -60,7 +78,13 @@ python -m creepguard.cli serve benchmarks/synthetic/relay_220v_control
 
 将启动行的 `url` 和 `token` 填入「本地只读服务」并连接校验。可运行整板检查、选中两网络实时快检或预演开槽。服务仅监听 `127.0.0.1`，默认每次启动更换令牌，按 Ctrl+C 关闭。请勿分享启动行。服务读取磁盘上的已保存内容，UUID 相同的副本也可能有不同几何。
 
-核对 PCB 后，从网络对列表高亮空气与爬电路径，或定位候选槽和修复项。UUID 不同或缺失会阻止打标。预演的 `PLANNED` 只描述方案，当前板状态见 `geometry_before`。扩展与服务均不改动工程、配置或图元，也不提供写入、应用或回滚接口。写回仍须独立使用 CLI `fix --apply` 或 MCP `confirm_write=true`。
+| 面板操作 | 只读请求和结果 |
+| --- | --- |
+| 检查覆铜/板框就绪 | `POST /api/prepare` 只接受 `{}`。遇到 `MISSING_POURED_CACHE`，点击「定位修复清单坐标」跳转到缺缓存的覆铜包围盒 |
+| 预演开槽方案 | `POST /api/plan-preview` 仅接受可选的 `profile`（默认 `max_margin`，可选 `balanced`、`min_cut`）和 `offset_stress`（正数，最多 5 mm）。例如 `{"profile":"min_cut","offset_stress":0.20}` |
+| 方案对比与偏移预警 | `diff.alternatives` 按排名列出槽数、总长、面积、最小裕量和铜距裕量。输入偏移且有候选槽时，`sensitivity` 显示四向判定、失效方向、最坏区间与障碍码。留空跳过压测 |
+
+核对 PCB 后，从网络对列表高亮空气与爬电路径，或定位候选槽和修复项。每次标记前都重新读取板 UUID，缺失或不一致时阻断。预演的 `PLANNED` 只描述方案，当前板状态见 `geometry_before`。服务要求 `X-CreepGuard-Token`，请求体上限 64 KiB，未知字段返回 HTTP 400。结果声明 `read_only=true`、`write_allowed=false`。扩展和服务不提供写回或回滚接口。写回仍须独立使用 CLI `fix --apply` 或 MCP `confirm_write=true`。
 
 ## 免 TOML 快检与可执行修复清单
 
@@ -80,7 +104,7 @@ JSON 给出空气与两态沿面的 `[L, U]` 和路径（µm）、最近导体 `
 | --- | --- |
 | `UNDERBODY_VERIFIED` | 已声明、具体型号且引脚完整的数字隔离器或光耦可搜索体下通道，仍保护铜、焊盘、孔和禁区 |
 | `UNDERBODY_REVIEW_REQUIRED` | 仅匹配系列、引脚不全或自定义分组的器件保留凸包，待人工复核 |
-| `UNDERBODY_FORBIDDEN` | 变压器、继电器、隔离电源及 X/Y 电容均保留凸包 |
+| `UNDERBODY_FORBIDDEN` | 变压器、继电器、隔离电源、隔离传感器及 X/Y 电容均保留凸包 |
 
 经器件与工艺核验后，可在 `[overrides.components.U43]` 下用 `underbody_slot = "VERIFIED"` 显式指定。也接受 `REVIEW_REQUIRED`、`FORBIDDEN` 和三种带 `UNDERBODY_` 前缀的写法。该设置只控制体下通道，不能解除其他门禁。
 
@@ -155,6 +179,18 @@ python -m creepguard.cli fix $p --dry-run --profile balanced
 - **连续保守下界** 在 `creepguard.toml` 的 `[fab]` 中分别设置槽宽公差 `slot_width_tol_mm`（默认 ±0.20 mm）和位置误差半径 `position_err_mm`（默认 0）。先用最小槽宽判断是否达到计槽门槛 X。最坏模式再将有效槽每侧向内收缩半个宽度公差加位置误差，只给所有允许平移下必被铣去的部分计入绕行距离。槽芯为空时不增加沿面距离。
 - **偏移测试** `--offset-stress 0.20` 将整批新槽沿最长槽的轴向和法向各平移 ±0.20 mm，保留已配置的制造公差，逐向复核障碍和全部目标。JSON 的 `sensitivity.collapsed_directions` 标出基线通过后失效的方向。离散 4 向偏移压力测试用于识别临界槽位敏感性，不等同于连续全方向最坏证明。连续保守下界请配置 `fab.position_err_mm`。压力测试不改变写回判定。
 - **工程选槽** `--profile max_margin|min_cut|balanced` 默认选用 `max_margin`，即选择最小裕量最大的方案。`min_cut` 优先减少槽数、总长度（含圆端）和切削面积。`balanced` 优先保留 0.25 mm 裕量（受空气余量上限约束），再减少槽数、面积和长度。两种新策略都在缩窄、缩短后复验全部目标的名义和最坏状态。`min_cut` / `balanced` 仅优化铣槽长度与切削面积，不代表板件机械刚度认证。
+
+### XDS110 实测 · 精确测地线搜索加速
+
+以下为同一外部工程副本、同一局部网络对和规则下的预演记录。优化前后各策略的完整 `planId` 一致，表中仅列前 12 位。耗时随板型与环境变化。
+
+| 策略 | 优化前 → 优化后 | 加速 | `planId` 前缀 |
+| --- | ---: | ---: | --- |
+| `max_margin` | 193.87 → 27.06 s | 7.16× | `f8dea0aede4c` |
+| `balanced` | 333.39 → 52.22 s | 6.38× | `f5a38b452014` |
+| `min_cut` | 242.34 → 50.33 s | 4.81× | `46603da4576e` |
+
+`balanced` 相对默认方案缩短 3.87 mm（-11.53%），少切 6.20 mm²（-11.65%），原位最小裕量同为 +0.1748 mm。两案在 `axial+` 偏移 0.20 mm 时均跌至 [7.931, 7.935] mm，低于 8.00 mm。局部网络对的结果不可外推至整板，完整隔离带中 `5V ↔ AGND` 的空气间隙仅 0.940 mm，仍以 `CLEARANCE_FAIL` 拒改。
 
 ## 反例和其他 CLI 用法
 

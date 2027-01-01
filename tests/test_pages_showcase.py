@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 DEMOS = ("relay_220v_after.html", "acdc_flyback_refusal.html",
-         "poe_bms_quick_audit.html", "tolerance_collapse.html")
+         "poe_bms_quick_audit.html", "tolerance_collapse.html", "offset_sensitivity.html")
 EVENT = "#嘉立创EDA AI生态热身赛"
 GITHUB = "https://github.com/flankdensn-svg/creepguard"
 
@@ -59,7 +61,9 @@ def test_external_evidence_is_public_metadata_only():
     for text in ("RULE.CREEPAGE=0", "NATIVE_RULES_NOT_COMPARABLE", "PARTIAL_BARRIER_SCOPE",
                  "EXACT_MATCH=True", "failed/39", "e485 L2 AGND", "failed/38", "e578 L2 +12V",
                  "inspect benchmarks/synthetic/relay_220v_control --pair AC_L GND",
-                 "python benchmarks/verify_all.py --real-eprj3-dir", "E3", "E4", "安规认证"):
+                 "python benchmarks/verify_all.py --real-eprj3-dir", "E3", "E4", "安规认证",
+                 "193.87 s → 27.06 s", "7.16×", "-11.53%", "-11.65%", "axial+ 0.20 mm",
+                 "creepguard init", "NSM2015", "ISOLATED_SENSOR", "creepguard prepare", "verify --fab", ".eext"):
         assert text in index
 
 
@@ -70,6 +74,8 @@ def test_demos_are_offline_synthetic_and_csp_matches_script(name):
     assert meta["evidence"] == "SYNTHETIC(E1/E2)"
     assert meta["native"] == "NOT_RUN" and meta["native_summary"] is None
     assert not re.search(r"https?://|<script\b[^>]*\bsrc\s*=|<link\b|\burl\s*\(", page, re.I)
+    assert not re.search(r"innerHTML|@import|GPL|\.epro2?|\.eprj3|Gerber", page, re.I)
+    assert 'href="../index.html"' in page and "← 返回交互展台" in page
     assert str(ROOT) not in page and ROOT.as_posix() not in page
     for token in ("fe3566c6d1674c9d81306555ebbb6f82", "EXT_3V3", "XDS_VCC",
                   "5e314bff86cf4ee5b3a65d6bc5e2b8ca", "3f3a53b7ddab43d8193a55dd0424dfe",
@@ -108,6 +114,84 @@ def test_analytic_tolerance_collapse():
     assert "TOLERANCE_MARGIN_WARNING" in row["min"]["codes"]
     index = (DOCS / "index.html").read_text(encoding="utf-8")
     assert "8.079 mm PASS" in index and "6.000 mm FAIL" in index
+
+
+def test_offset_sensitivity_demo():
+    name = "offset_sensitivity.html"
+    data, page = _data(name), _demo(name)
+    assert data["rule"] == {"pd": "PD2", "x": 1000, "tol": 200, "creep": 8000, "air": 4000}
+    assert data["slot"] == {"axis": [[0, -2400], [0, 2400]], "width": 1600, "minimum": 1400}
+    assert data["air"]["L"] == data["air"]["U"] == 6000
+    assert [r["offset_um"] for r in data["rows"]] == list(range(-300, 301, 50))
+    rows = {r["offset_um"]: r for r in data["rows"]}
+    for offset, row in rows.items():
+        for metric in (row["nom"], row["worst"]):
+            assert metric["L"] <= metric["U"] and len(metric["pathU"]) > 2
+            assert metric["L"] >= 8000 if metric["state"] == "PASS" else metric["U"] < 8000
+        worst = row["worst"]
+        assert worst["state"] == ("PASS" if abs(offset) <= 150 else "FAIL")
+    center = rows[0]["worst"]
+    assert [round(center[k]) for k in ("L", "U")] == [8180, 8204]
+    core = data["core"]
+    assert core["position_err_um"] == 200 and core["width"] == 1000
+    assert core["state"] == "FAIL" and round(core["L"]) == 7915
+    for offset in (-200, 200):
+        assert rows[offset]["nom"]["state"] == "PASS"
+        worst = rows[offset]["worst"]
+        assert core["U"] < worst["L"] <= worst["U"] <= 7960
+        assert [round(worst[k]) for k in ("L", "U")] == [7932, 7951]
+    profiles = data["profiles"]
+    assert [p["profile"] for p in profiles] == ["max_margin", "balanced", "min_cut"]
+    assert [len(p["collapsed_directions"]) for p in profiles] == [0, 2, 3]
+    for key in ("total_length_mm", "total_area_mm2", "min_worst_margin_mm"):
+        assert profiles[0][key] > profiles[1][key] > profiles[2][key] > 0
+    table = re.search(r"<tbody>(.*?)</tbody>", page, re.S)[1]
+    for p in profiles:
+        assert f'<code>{p["profile"]}</code>' in table
+        assert f'{p["min_worst_margin_mm"]:.6f}' in table
+    assert 'min="-0.30" max="0.30" step="0.05"' in page
+    assert "不等同于连续全方向最坏证明" in page and "不代表机械刚度认证" in page
+
+
+def test_offset_slider_updates_paths_and_badges():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise the offline slider")
+    script = r"""
+const assert = require("node:assert/strict"), vm = require("node:vm"), fs = require("node:fs");
+const page = fs.readFileSync(process.argv[2], "utf8");
+const element = () => ({
+    setAttribute(k, v) {this[k] = String(v);}, addEventListener(k, f) {this[k] = f;}
+});
+const els = Object.fromEntries(Array.from(page.matchAll(/ id="([^"]+)"/g), m => [m[1], element()]));
+const buttons = Array.from(page.matchAll(/data-offset="([^"]+)"/g), m => ({...element(),dataset:{offset:m[1]}}));
+const document = {getElementById: id => els[id], querySelectorAll: () => buttons};
+els.offset.value = "0";
+els["slider-data"].textContent = page.match(/<script id="slider-data"[^>]*>(.*?)<\/script>/s)[1];
+vm.runInNewContext(page.match(/<script>(.*?)<\/script>/s)[1], {document});
+assert.equal(els["worst-state"].textContent, "PASS");
+assert.equal(els["worst-value"].textContent, "[8.180, 8.204] mm");
+const air = els["air-path"].points, center = els["worst-path"].points;
+assert.equal(buttons.length, 3);
+for (const button of buttons) {
+    button.click();
+    const offset = Number(button.dataset.offset);
+    assert.equal(els["nom-state"].textContent, "PASS");
+    assert.equal(els["worst-state"].textContent, offset ? "FAIL" : "PASS");
+    if (offset) {
+        assert.equal(els["worst-value"].textContent, "[7.932, 7.951] mm");
+        assert.notEqual(els["worst-path"].points, center);
+    }
+    assert.equal(els["air-path"].points, air);
+    assert.equal(Number(els["core-slot"].y1), -2400 + 1000 * offset);
+}
+els.offset.value = "-0.30";
+els.offset.input();
+assert.equal(els["nom-state"].textContent, "FAIL");
+assert.equal(els.reading.textContent, "-0.30 mm");
+"""
+    subprocess.run([node, "-", DOCS / "demo/offset_sensitivity.html"], input=script, encoding="utf-8",
+                   timeout=10, check=True)
 
 
 def test_relay_repaired_and_refusals_actionable():

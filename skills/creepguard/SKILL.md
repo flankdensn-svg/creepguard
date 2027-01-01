@@ -12,6 +12,9 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 ## 读取和预演
 
 - 先运行 `creepguard doctor --json`，记录依赖、原生客户端状态和 Schema 冲突。不要将探测成功当作实时 DRC 通过。
+- 从零配置时先用 `creepguard init P --format text` 查看 TOML。多板加 `--board UUID`，需要保存时用 `creepguard init P --board UUID --out NEW.toml`。输出路径须为新文件，遇到 `CONFIG_EXISTS` 保留原件。默认 JSON 中的 `DRAFT` 和退出 0 只表示生成成功，几何仍为 `UNMEASURED`。每个配对均为 `spec_confirmed = false`，域为 `UNKNOWN`。请责任人逐项核对网络、工作电压、绝缘类型、距离要求及其依据。
+- `差分采样.eprj3` 的 NSM2015 按 `ISOLATED_SENSOR` 识别，默认 `UNDERBODY_FORBIDDEN`。核对两侧引脚分组，保留器件体下保护。即使能起草配置，存在 `MISSING_OUTLINE` 时仍须先处理板框。
+- 执行 `creepguard prepare P --format text`，检查闭合板框及覆铜缓存。`READY` 不表示距离合格。只读结果中的 `missing_pours` 和 `remediation` 可用于定位待修区域。
 - 运行 `creepguard inspect P --format json`。P 可为工程目录、.eprj3 文件或只读 .epro2。默认读取工程目录或归档旁的 creepguard.toml。需要时给 inspect、fix、verify、report 指定相同的 `--config C`。多板工程用 `--board UUID` 选择目标，复验时用对应回执定位。
 - 没有 TOML 时，用 `creepguard inspect --pair NET_A NET_B P --format text` 快检，可重复传 `--pair`。可选 `--pd PD1|PD2|PD3` 只改变计槽门槛。没有参数和配置时按 PD2 计槽并标记 `QUICK_AUDIT_DEFAULT_PD2`。报告真实区间、最近导体、路径和域告警。距离要求为空，退出 2，有旁路短接时退出 1。不得把快检转为写回请求。
 - 查看 `remediation` 或 HTML 的可执行修复清单，按层和 ID 核对覆铜缓存、按端点闭合板框，空气不足时给出移件建议。核对命令中的工程路径和网络名，再在副本上复验。源码环境需先将 `src` 加入 `PYTHONPATH`。
@@ -32,9 +35,11 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 ## PCB 只读定位
 
 1. 在仓库根目录运行 `python scripts/build_eext.py`。在嘉立创 EDA 专业版「扩展管理器」导入并启用 `dist/creepguard-companion-1.1.0.eext`。激活目标 PCB，选择「CreepGuard → 打开隔离检查面板...」。
-2. 离线导入 `inspect`、`fix --dry-run` 的 JSON 或本地 HTML 导出的 `creepguard-evidence.json`。若需实时检查，运行 `creepguard serve P [--config C] [--board UUID] [--port 18765]`。服务仅绑定 `127.0.0.1`，将启动行中的 `url` 和 `token` 填入面板并连接校验。不要转发令牌或记录到报告中。结束后按 Ctrl+C 关闭。
+2. 离线导入 `prepare`、`inspect`、`fix --dry-run` 的 JSON 或本地 HTML 导出的 `creepguard-evidence.json`。若需实时检查，运行 `creepguard serve P [--config C] [--board UUID] [--port 18765]`。服务仅绑定 `127.0.0.1`，将启动行中的 `url` 和 `token` 填入面板并连接校验。不要转发令牌或记录到报告中。结束后按 Ctrl+C 关闭。
 3. 核对当前板和报告 UUID，再检查保存版本。缺失或不一致时停止定位，请重新选择工程或导出报告。选中两网络的快检仅测距，保留 `UNKNOWN_DOMAIN`、`PARTIAL_BARRIER_SCOPE` 等限制。核对 `underbody_policy` 与封装本体爬电边界。
-4. 选择网络对高亮双路径，查看候选槽或定位修复清单坐标，最后清除标记。预演要同时报告 `geometry_before` 与方案状态。扩展和服务均无写回、应用、回滚接口，禁止把面板操作视为写回授权。
+4. 点击「检查覆铜/板框就绪」。`POST /api/prepare` 仅接受 `{}`。若有 `MISSING_POURED_CACHE`，点击「定位修复清单坐标」核对包围盒、网络与层。服务不提供覆铜重建。
+5. 预演可选最大裕量、均衡减槽或最小切削。`POST /api/plan-preview` 仅允许 `profile` 和 `offset_stress` 两个可选字段，例如 `{"profile":"balanced","offset_stress":0.20}`。面板压测值须大于 0 且不超过 5 mm，留空跳过。报告 `geometry_before`、方案状态、`diff.alternatives` 的排名与切削量，并单列 `sensitivity` 的失效方向、最坏区间、裕量和障碍。没有压测结果时不可记为四向通过。
+6. 选择网络对高亮双路径，查看候选槽，最后清除标记。面板每次调用标记接口前重新核对板 UUID。请求体最多 64 KiB，未知字段返回 HTTP 400，结果为 `read_only=true`、`write_allowed=false`。扩展和服务均无写回、应用、回滚接口，禁止把面板操作视为写回授权。
 
 ## 写回与复验
 
@@ -68,6 +73,18 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 **严禁代用户传 `confirm_write: true`。** 计划和回执标识仅在当前服务会话有效。计划过期或被消费后须重新预演。不可改用 CLI 绕过确认。
 
 ## 离线复现与结果边界
+
+用 `python scripts/build_pages.py` 重建 [五个离线演示](../../docs/index.html)。[第五个演示](../../docs/demo/offset_sensitivity.html)在合成圆焊盘上扫描 −0.30 至 +0.30 mm 共 13 档，展示原位通过、轴向 ±0.20 mm 失效和连续保守核心。下方三策略表另用方焊盘。全部标注 `SYNTHETIC(E1/E2)`，不能作为真实板或原生 DRC 证据。
+
+引用 XDS110 的精确测地线搜索加速记录时，说明是同一外部样本的历史预演。各策略优化前后 `planId` 一致，以下仅列前 12 位，切勿将其用作当前会话的写入标识。
+
+| 策略 | 优化前 → 优化后 | 加速 | `planId` 前缀 |
+| --- | ---: | ---: | --- |
+| `max_margin` | 193.87 → 27.06 s | 7.16× | `f8dea0aede4c` |
+| `balanced` | 333.39 → 52.22 s | 6.38× | `f5a38b452014` |
+| `min_cut` | 242.34 → 50.33 s | 4.81× | `46603da4576e` |
+
+`balanced` 在该板原位保持最小裕量并少切 11.65% 面积，仍有 `axial+`、`axial-` 两个失效方向。报告时保留这项风险。软件 E3 不含实物 E4 验证，不构成 IEC 安规或机械刚度认证。
 
 外部工程复验使用 `python benchmarks/verify_all.py --real-eprj3-dir "<外部转存目录>" --json`。仅在仓库外的临时副本中对 XDS110 规划、写入、复验、报告及回滚，核对完整带拒改与另两板的修复清单。原件和证据产物不得放进 MIT 仓库。省略目录时 `goal4_local_verification=EXTERNAL_NOT_PROVIDED`，不得把外部 3 / 3 的历史记录算作本次实测。
 
