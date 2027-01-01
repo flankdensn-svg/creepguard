@@ -92,8 +92,10 @@ def build_slider_payload(board: BoardIR, target: PairTarget, slot: Slot, *,
     protected = document_keep_outs(document) if document else ()
     other_slots = tuple(other_slots)
     tol = fab.slot_width_tol_mm
+    position_err = fab.position_err_mm or 0.0
     for i, item in enumerate(other_slots):
-        existing.append(SlotInput(f"fixed-{i}", item.axis, item.width_mm, True, tol))
+        existing.append(SlotInput(f"fixed-{i}", item.axis, item.width_mm, True, tol,
+                                  position_err_mm=position_err))
 
     def measure(cuts):
         return measure_pair_both_distances(
@@ -117,7 +119,7 @@ def build_slider_payload(board: BoardIR, target: PairTarget, slot: Slot, *,
         check = evaluate_slot_effectiveness(width, x, fab)
         codes = (*check.codes, *slot_refusal_codes(
             board, (*other_slots, trial), fab=fab, keep_outs=protected, isolation_refs=isolation_refs))
-        cut = SlotInput("slider", trial.axis, width, True, tol)
+        cut = SlotInput("slider", trial.axis, width, True, tol, position_err_mm=position_err)
         air, nominal, worst = measure([*existing, cut])
         rows.append({"w": w, "nom": sample(width, nominal, air, codes),
                      "min": sample(max(0, check.worst_width_mm), worst, air, codes)})

@@ -20,6 +20,9 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 - 检查每个网络对的规则依据、名义和最坏值。严禁跳过 `UNMEASURED`。遇到未知域、规则未核验或证据缺失，保留原因并停止写回。不得自行补签 spec_confirmed 或编造 basis。
 - 使用 `fix --format text` 时运行 `creepguard fix P --dry-run --format text`。核对最近焊盘、Top-3 候选槽方案、最坏裕量、面积、铜边余量、绕槽 ID 和移件建议。候选不足三个时按实展示。用 `creepguard fix P --dry-run` 读取完整 JSON，检查 `planId`、`diff.alternatives`、双态及反事实结果。`PLANNED` 只代表预演。归档须先由用户导出为含 `pcb/*.epcb2` 的独立工程副本。
 
+- 选槽用 `fix P --dry-run --profile max_margin|min_cut|balanced`。默认 `max_margin` 最大化最小裕量。`min_cut` 优先少槽、短槽，`balanced` 优先保留受空气余量限制的 0.25 mm 裕量再减小切削面积。核对总长度、面积和最小裕量，写回时沿用预演的策略。`min_cut` / `balanced` 不代表板件机械刚度认证。
+- 可加 `--offset-stress 0.20` 查看整批槽轴向、法向各 ±0.20 mm 的 `sensitivity.collapsed_directions` 和障碍码。离散四向压力测试不能证明连续全方向最坏情况。连续保守下界请单独配置 `fab.position_err_mm`，勿把槽宽公差 `slot_width_tol_mm` 当成位置误差。
+
 ### I01–I08 判读要点
 
 - `TRuleContext.CREEPAGE` 的 `creepageDistance` 独立换算，**1 单位 = 10 mil = 0.254 mm**，`unit` 只控制显示。PCB 坐标及父 `POUR` 轮廓每单位 1 mil = 0.0254 mm。三态规则选择器区分匹配、不匹配、未知。未知作用域可能胜出或并列时保留 `RULE_SELECTOR_UNRESOLVED`，禁止强行回退或用零值豁免。

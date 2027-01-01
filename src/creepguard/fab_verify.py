@@ -448,10 +448,10 @@ class _Actual:
         return dict(start=self.axis.coords[0], end=self.axis.coords[-1], width_mm=self.width_mm,
                     kind="polygon" if self.polygon is not None else "capsule")
 
-    def cut(self, sid, tol):
-        if self.polygon is not None:
-            return SlotInput(sid, self.polygon, self.width_mm, False, tol)
-        return SlotInput(sid, self.axis, self.width_mm, True, tol)
+    def cut(self, sid, tol, *, position_err_mm=0.0):
+        geom = self.axis if self.polygon is None else self.polygon
+        return SlotInput(sid, geom, self.width_mm, self.polygon is None, tol,
+                         position_err_mm=position_err_mm)
 
 
 def _compare(slot: Slot, actual: _Actual) -> dict:
@@ -556,7 +556,7 @@ def verify_fab_slots(a, fab, *, receipt=None) -> dict:
         cut, row = matched[sid]
         result["matches"].append(dict(slot_id=sid, **row))
         codes.extend(row["codes"])
-        cuts.append(cut.cut(sid, a.fab.slot_width_tol_mm))
+        cuts.append(cut.cut(sid, a.fab.slot_width_tol_mm, position_err_mm=a.fab.position_err_mm or 0.0))
 
     findings, _ = _measure(a.board, a.targets, a.doc, a.fab, [], cuts=cuts)
     result["fab_findings"] = findings

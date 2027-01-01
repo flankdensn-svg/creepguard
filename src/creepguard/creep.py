@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from decimal import Decimal
 from itertools import islice, pairwise
 from math import cos, dist, fsum, inf, isfinite, nextafter, pi, sin
 from typing import Literal, NamedTuple
@@ -21,7 +22,7 @@ from shapely.ops import nearest_points
 
 from .air import (
     AirMeasurement, Capsule, Circle, Geometry, LayerId, _DrilledCircle, _NetCopper,
-    _cross_layer, _verdict, compute_clearance,
+    _check_mm, _cross_layer, _verdict, compute_clearance,
 )
 from .fab import FabProfile, evaluate_slot_effectiveness
 from .log import Diagnostic
@@ -40,6 +41,7 @@ class SlotInput:
     nominal_width_mm: float
     is_round_slot: bool = False
     width_tol_mm: float = 0.2
+    position_err_mm: float = 0.0
 
     def shape(self) -> Geometry:
         if self.is_round_slot:
@@ -111,11 +113,11 @@ def _bounds(geom: Geometry, n: int, shrink: float = 0.0) -> tuple[BaseGeometry, 
         inner, outer = zip(*(_bounds(disk, n) for disk in geom.circles))
         return union_all([geom.polygonal, *inner]), union_all([geom.polygonal, *outer])
     if isinstance(geom, (Circle, Capsule)):
-        axis = geom.axis
-        radius = max(0.0, geom.radius_mm - shrink)
-        if not radius:
-            core = Polygon() if shrink else axis
+        radius = geom.radius_mm - shrink
+        if radius <= 0:
+            core = Polygon() if shrink else geom.axis
             return core, core
+        axis = geom.axis
         inner, outer = _sweep(axis, radius, n, False), _sweep(axis, radius, n, True)
         if isinstance(geom, _DrilledCircle):
             # Subtraction reverses the inclusion order for the drill.
@@ -135,7 +137,12 @@ def _bounds(geom: Geometry, n: int, shrink: float = 0.0) -> tuple[BaseGeometry, 
         strips = [_sweep(LineString(edge), shrink, n, outer) for edge in _edges(geom)]
         return geom.difference(union_all(strips))
 
-    return eroded(True), eroded(False)
+    # An empty inner approximation alone cannot rule out a small surviving core.
+    outer = eroded(False)
+    if outer.is_empty:
+        empty = Polygon()
+        return empty, empty
+    return eroded(True), outer
 
 
 def _turn(a: XY, b: XY, c: XY) -> float:
@@ -302,6 +309,7 @@ def _geodesic(surface: Polygon, a: BaseGeometry, b: BaseGeometry) -> _Route:
 def _solve(outline: BaseGeometry, a: BaseGeometry, b: BaseGeometry,
            holes: list[BaseGeometry]) -> _Route | None:
     """None means missing contact. Infinity means two separate board pieces."""
+    holes = [hole for hole in holes if not hole.is_empty]
     surface = outline.difference(union_all(holes)) if holes else outline
     if not surface.intersects(a) or not surface.intersects(b):
         return None
@@ -322,10 +330,15 @@ def _solve(outline: BaseGeometry, a: BaseGeometry, b: BaseGeometry,
 
 def _envelope(a: Geometry, b: Geometry, outline: Geometry, cuts: list[tuple[Geometry, float]],
               max_interval_mm: float, max_segments: int,
-              notes: list[Diagnostic]) -> tuple[float, _Route, list[BaseGeometry]]:
+              notes: list[Diagnostic], *, required_mm: float | None, adaptive_refine: bool,
+              refine_interval_mm: float, refine_max_segments: int) -> tuple[float, _Route, list[BaseGeometry]]:
     lower, best = 0.0, _NO_PATH
     best_holes = []
     n = 32
+    refined = False
+    failure = None
+    target_interval, limit = max_interval_mm, max_segments
+    can_refine = adaptive_refine and (refine_interval_mm < max_interval_mm or refine_max_segments > max_segments)
     while True:
         ai, ao = _bounds(a, n)
         bi, bo = _bounds(b, n)
@@ -336,14 +349,15 @@ def _envelope(a: Geometry, b: Geometry, outline: Geometry, cuts: list[tuple[Geom
         relaxed = _solve(board_o, ao, bo, [inner for inner, _ in holes])
         if relaxed is None:
             notes.append(Diagnostic("NO_SURFACE_PATH", "missing terminal contact or unresolved path"))
-            return 0.0, _NO_PATH, []
+            failure = 0.0
+            break
         if not relaxed.points:
             notes.append(Diagnostic("DISCONNECTED_BOARD", "terminals on separate board pieces"))
-            return inf, _NO_PATH, []
+            failure = inf
+            break
         outer_holes = [outer for _, outer in holes]
-        if ai is ao and bi is bo and board_i is board_o and all(i is o for i, o in holes):
-            return relaxed.length, relaxed, outer_holes
-        strict = _solve(board_i, ai, bi, outer_holes)
+        exact = ai is ao and bi is bo and board_i is board_o and all(i is o for i, o in holes)
+        strict = relaxed if exact else _solve(board_i, ai, bi, outer_holes)
         previous = lower, best.length
         lower = max(lower, relaxed.length)
         if strict is not None and strict < best:
@@ -351,13 +365,26 @@ def _envelope(a: Geometry, b: Geometry, outline: Geometry, cuts: list[tuple[Geom
             best, best_holes = strict, outer_holes
         if lower > best.length:
             notes.append(Diagnostic("INCONSISTENT_BOUNDS", "polygonal bounds inverted"))
-            return 0.0, _NO_PATH, []
-        if best.length - lower < max_interval_mm:
+            failure = 0.0
             break
-        if n >= max_segments or (best.points and previous == (lower, best.length)):
-            notes.append(Diagnostic("INTERVAL_NOT_CONVERGED", f"interval still wide at {n} segments"))
+        borderline = required_mm is not None and bool(best.points) and lower < required_mm <= best.length
+        stagnant = best.points and previous == (lower, best.length)
+        if refined and not borderline:
             break
-        n = min(2 * n, max_segments)
+        if best.length - lower < target_interval or n >= limit or stagnant:
+            # Continue from the last resolution, preserving both certified bounds.
+            if refined or not can_refine or not borderline or n >= refine_max_segments:
+                break
+            refined = True
+            target_interval, limit = refine_interval_mm, refine_max_segments
+        n = min(2 * n, limit)
+    if refined:
+        notes.append(Diagnostic("ADAPTIVE_REFINED", f"refined boundary interval at {n} segments: "
+                                f"[{lower:.6f}, {best.length:.6f}] mm vs {required_mm:.6f} mm"))
+    if failure is not None:
+        return failure, _NO_PATH, []
+    if best.length - lower >= target_interval:
+        notes.append(Diagnostic("INTERVAL_NOT_CONVERGED", f"interval still wide at {n} segments"))
     return lower, best, best_holes
 
 
@@ -369,7 +396,7 @@ def _detoured(path: _Route, effective: list[str], holes: list[BaseGeometry]) -> 
         return ()
     bends = MultiPoint(turns)
     return tuple(sid for sid, hole in zip(effective, holes, strict=True)
-                 if hole.boundary.intersects(bends))
+                 if not hole.is_empty and hole.boundary.intersects(bends))
 
 
 def _crossed(path: _Route, slots: Iterable[SlotInput]) -> tuple[str, ...]:
@@ -409,11 +436,15 @@ def evaluate_creepage_envelope(
     x_groove_mm: float = 1.0, required_mm: float | None = None, *, mode: Mode = "nominal",
     layer_id: LayerId = 1, net_a: str = "", net_b: str = "",
     max_interval_mm: float = 0.05, max_segments: int = 256,
+    adaptive_refine: bool = True, refine_interval_mm: float = 0.008,
+    refine_max_segments: int | None = None,
 ) -> CreepMeasurement:
     """Measure between conductors in a board outline before slot subtraction.
 
     The default X is 1 mm (PD2). Supply the resolved groove and creepage
     requirements for other rules. A layer pair denotes the two terminal layers.
+    Only a threshold inside the first interval can trigger a second pass.
+    In worst_case, the bounds describe the guaranteed core of each active cut.
     """
     if mode not in ("nominal", "worst_case"):
         raise ValueError("expected nominal or worst_case")
@@ -421,11 +452,17 @@ def evaluate_creepage_envelope(
         note = Diagnostic("CROSS_LAYER_UNSUPPORTED", f"no 3D surface path for {layer_id}")
         return CreepMeasurement(layer_id, net_a, net_b, mode, 0.0, inf, (), (), (), (),
                                 "UNMEASURED", (note,))
-    for mm in (x_groove_mm, max_interval_mm):
+    if required_mm is not None:
+        _check_mm(required_mm)
+    for mm in (x_groove_mm, max_interval_mm, refine_interval_mm):
         if type(mm) not in (int, float) or not isfinite(mm) or mm <= 0:
             raise ValueError("expected positive finite X and interval in mm")
     if type(max_segments) is not int or max_segments < 32:
         raise ValueError("max_segments must be at least 32")
+    if refine_max_segments is not None and (type(refine_max_segments) is not int or refine_max_segments < 32):
+        raise ValueError("refine_max_segments must be None or an integer of at least 32")
+    if refine_max_segments is None:
+        refine_max_segments = max(max_segments, 1024) if max_segments >= 256 else max_segments
     _validate(geom_a)
     _validate(geom_b)
     _validate(outline, area=True)
@@ -433,6 +470,9 @@ def evaluate_creepage_envelope(
     effective, bridged, cuts, traversable = [], [], [], []
     worst = mode == "worst_case"
     for slot in slots:
+        if (type(slot.position_err_mm) not in (int, float) or not isfinite(slot.position_err_mm)
+                or slot.position_err_mm < 0):
+            raise ValueError("position_err_mm must be finite and non-negative")
         shape = slot.shape()
         _validate(shape, area=True)
         fab = FabProfile(slot_width_tol_mm=slot.width_tol_mm)
@@ -443,13 +483,21 @@ def evaluate_creepage_envelope(
         active = check.worst_effective if worst else check.nominal_effective
         if active:
             effective.append(slot.slot_id)
-            cuts.append((shape, slot.width_tol_mm / 2 if worst else 0.0))
+            # Only the core removed under every allowed translation earns credit.
+            shrink = slot.width_tol_mm / 2 if worst else 0.0
+            if worst and slot.position_err_mm:
+                # At exact collapse, 0.1 + 0.7 in binary leaves a spurious thin wall.
+                shrink = float(Decimal(str(shrink)) + Decimal(str(slot.position_err_mm)))
+            cuts.append((shape, shrink))
         else:
             bridged.append(slot.slot_id)
-        if not active or (worst and slot.width_tol_mm):
+        if not active or (worst and (slot.width_tol_mm or slot.position_err_mm)):
             traversable.append(slot)
 
-    lower, upper, holes = _envelope(geom_a, geom_b, outline, cuts, max_interval_mm, max_segments, notes)
+    lower, upper, holes = _envelope(
+        geom_a, geom_b, outline, cuts, max_interval_mm, max_segments, notes,
+        required_mm=required_mm, adaptive_refine=adaptive_refine,
+        refine_interval_mm=min(max_interval_mm, refine_interval_mm), refine_max_segments=refine_max_segments)
     state = _verdict(lower, upper.length, required_mm) if upper.points else "UNMEASURED"
     return CreepMeasurement(
         layer_id, net_a, net_b, mode, lower, upper.length, upper.points,
@@ -463,6 +511,8 @@ def _measure_creepage_modes(
     x_groove_mm: float, *,
     required_creepage_mm: float | None = None, layer_id: LayerId = 1,
     net_a: str = "", net_b: str = "", max_interval_mm: float = 0.05, max_segments: int = 256,
+    adaptive_refine: bool = True, refine_interval_mm: float = 0.008,
+    refine_max_segments: int | None = None,
 ) -> tuple[CreepMeasurement, CreepMeasurement]:
     slots = tuple(slots)
 
@@ -471,6 +521,8 @@ def _measure_creepage_modes(
             geom_a, geom_b, outline, slots, x_groove_mm, required_creepage_mm, mode=mode,
             layer_id=layer_id, net_a=net_a, net_b=net_b,
             max_interval_mm=max_interval_mm, max_segments=max_segments,
+            adaptive_refine=adaptive_refine, refine_interval_mm=refine_interval_mm,
+            refine_max_segments=refine_max_segments,
         )
 
     return measure("nominal"), measure("worst_case")
@@ -482,6 +534,8 @@ def measure_pair_both_distances(
     required_creepage_mm: float | None = None, layer_id: LayerId = 1,
     net_a: str = "", net_b: str = "", source_a: str = "", source_b: str = "",
     tol_mm: float = 0.0, max_interval_mm: float = 0.05, max_segments: int = 256,
+    adaptive_refine: bool = True, refine_interval_mm: float = 0.008,
+    refine_max_segments: int | None = None,
 ) -> tuple[AirMeasurement, CreepMeasurement, CreepMeasurement]:
     """Return independent clearance, nominal creepage and worst-case creepage."""
     air = compute_clearance(geom_a, geom_b, required_clearance_mm, layer_id=layer_id,
@@ -490,5 +544,6 @@ def measure_pair_both_distances(
     nominal, worst = _measure_creepage_modes(
         geom_a, geom_b, outline, slots, x_groove_mm, required_creepage_mm=required_creepage_mm,
         layer_id=layer_id, net_a=net_a, net_b=net_b,
-        max_interval_mm=max_interval_mm, max_segments=max_segments)
+        max_interval_mm=max_interval_mm, max_segments=max_segments, adaptive_refine=adaptive_refine,
+        refine_interval_mm=refine_interval_mm, refine_max_segments=refine_max_segments)
     return air, nominal, worst

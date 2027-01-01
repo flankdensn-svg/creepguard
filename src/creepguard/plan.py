@@ -15,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from itertools import pairwise
+from typing import Literal
 
 from shapely import STRtree, union_all
 from shapely.geometry import LineString, Point, Polygon
@@ -44,6 +45,10 @@ UNVERIFIED_PLANE = "UNVERIFIED_PLANE"
 BEAM_WIDTH = 4
 MAX_SLOTS = 3
 _TOP_PLANS = 3
+PlanProfile = Literal["max_margin", "min_cut", "balanced"]
+PLAN_PROFILES = ("max_margin", "min_cut", "balanced")
+OFFSET_STRESS_DISCLAIMER = ("离散 4 向偏移压力测试（±轴向/±法向），用于识别临界槽位敏感性，"
+                            "不等同于连续全方向最坏证明；连续保守下界请配置 fab.position_err_mm。")
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -101,6 +106,10 @@ class Slot:
         start = ((a[0]+d[0])/2, (a[1]+d[1])/2)
         end = ((b[0]+c[0])/2, (b[1]+c[1])/2)
         return cls(start, end, round(width, 12))
+
+
+def _slot_overall_length(slot: Slot) -> float:
+    return math.dist(slot.start, slot.end) + slot.width_mm
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +381,7 @@ def _existing_cuts(board: BoardIR, fab: FabProfile, doc: Document | None) -> lis
     # An arbitrary cutout carries no nominal cutter size in BoardIR. Only
     # credit a disk known to fit, never its (possibly much wider) bounding box.
     result = []
+    position_err = fab.position_err_mm or 0.0
     for hole in board.holes:
         if doc and hole.source_type == "FILL" and not hole.component_ref:
             row = doc.records.get(hole.source_id)
@@ -380,12 +390,13 @@ def _existing_cuts(board: BoardIR, fab: FabProfile, doc: Document | None) -> lis
                 slot = Slot.from_fill_path(path)
                 if slot and hole.geom.equals_exact(parse_pcb_path(path[0], []), 0):
                     result.append(SlotInput(hole.source_id, slot.axis, slot.width_mm, True,
-                                            fab.slot_width_tol_mm))
+                                            fab.slot_width_tol_mm, position_err_mm=position_err))
                     continue
         center = hole.geom.representative_point()
         width = 2 * center.distance(hole.geom.boundary)
         if width > 0:
-            result.append(SlotInput(hole.source_id, center, width, True, fab.slot_width_tol_mm))
+            result.append(SlotInput(hole.source_id, center, width, True, fab.slot_width_tol_mm,
+                                    position_err_mm=position_err))
     return result
 
 
@@ -407,6 +418,23 @@ class _Pair:
                                self.target.thresholds.clearance.required_mm - air.lower_mm)
 
 
+def _build_pairs(board: BoardIR, targets: Iterable[PairTarget]) -> list[_Pair] | str:
+    """Resolve copper and air contacts once per target, or return a refusal code."""
+    pairs = []
+    for t in targets:
+        if t.layer_id not in (1, 2):
+            return "UNSUPPORTED_LAYER"
+        if not t.net_a or not t.net_b or t.net_a == t.net_b or UNKNOWN_DOMAIN in (t.net_a, t.net_b):
+            return UNKNOWN_DOMAIN
+        a, b = (_net_copper(board.copper, net, t.layer_id) for net in (t.net_a, t.net_b))
+        if a.geom.is_empty or b.geom.is_empty:
+            return "MISSING_CONDUCTOR"
+        air = compute_clearance(a, b, t.thresholds.clearance.required_mm, net_a=t.net_a, net_b=t.net_b,
+                                layer_id=t.layer_id, tol_mm=t.air_tol_mm)
+        pairs.append(_Pair(t, a, b, _attribute_clearance(air, board.copper)))
+    return pairs or UNKNOWN_DOMAIN
+
+
 @dataclass(frozen=True, slots=True)
 class _Batch:
     slots: tuple[Slot, ...]
@@ -425,6 +453,16 @@ class _Batch:
     def rank(self) -> tuple:
         return self.rank_key(self.slots, min(self.margins))
 
+    def rank_for(self, profile: PlanProfile, balanced_floor: float = 0.0) -> tuple:
+        if profile == "max_margin":
+            return self.rank()
+        margin = min(self.margins)
+        length = round(sum(_slot_overall_length(s) for s in self.slots), 6)
+        area = round(sum(s.area_mm2 for s in self.slots), 6)
+        if profile == "min_cut":
+            return (len(self.slots), length, area, -margin, self.slots)
+        return (0 if margin >= balanced_floor else 1, len(self.slots), area, length, -margin, self.slots)
+
     def beam_rank(self) -> tuple:
         # Equal bottlenecks are common on repeated channels. Prefer progress
         # on the next-worst pair before breaking a partial tie on area.
@@ -433,6 +471,7 @@ class _Batch:
     def summary(self, rank: int, obstacles: _Obstacles) -> dict:
         return dict(rank=rank, selected=rank == 1, slot_count=len(self.slots),
                     slots=[asdict(s) for s in self.slots],
+                    total_length_mm=sum(_slot_overall_length(s) for s in self.slots),
                     total_area_mm2=sum(s.area_mm2 for s in self.slots),
                     min_worst_margin_mm=min(self.margins),
                     min_copper_margin_mm=min(
@@ -442,7 +481,8 @@ class _Batch:
 
 def _measure(board: BoardIR, pairs: list[_Pair], existing: list[SlotInput],
              fab: FabProfile, slots: tuple[Slot, ...]) -> _Batch:
-    cuts = existing + [SlotInput(f"new-{i}", s.axis, s.width_mm, True, fab.slot_width_tol_mm)
+    cuts = existing + [SlotInput(f"new-{i}", s.axis, s.width_mm, True, fab.slot_width_tol_mm,
+                                  position_err_mm=fab.position_err_mm or 0.0)
                        for i, s in enumerate(slots, 1)]
     nominal, worst, margins = [], [], []
     for pair in pairs:
@@ -457,6 +497,74 @@ def _measure(board: BoardIR, pairs: list[_Pair], existing: list[SlotInput],
         margins.append(min(air.lower_mm - req.clearance.required_mm,
                            min(n.lower_mm, w.lower_mm) - req.creepage.required_mm))
     return _Batch(slots, tuple(nominal), tuple(worst), tuple(margins))
+
+
+def analyze_slot_position_sensitivity(
+    board: BoardIR, targets: PairTarget | Iterable[PairTarget], slots: Iterable[Slot], *,
+    fab: FabProfile = FabProfile(), offset_mm: float = 0.20, keep_outs: Iterable[BaseGeometry] = (),
+    document: Document | None = None, isolation_refs: Iterable[str] = (),
+) -> dict:
+    """Translate the proposed batch together, leaving existing cuts and copper fixed.
+
+    Each probe reports the minimum-margin target's intervals and all target rows.
+    The four translations sample sensitivity only.
+    """
+    if type(offset_mm) not in (int, float) or not math.isfinite(offset_mm) or offset_mm <= 0:
+        raise ValueError("offset_mm must be positive and finite")
+    slots = tuple(sorted(slots))
+    result = dict(offset_mm=offset_mm, disclaimer=OFFSET_STRESS_DISCLAIMER)
+    if not slots:
+        return dict(result, baseline_passed=False, baseline_min_margin_mm=None, baseline_obstacle_codes=[],
+                    all_probes_passed=False, collapsed_directions=[], min_probe_margin_mm=None,
+                    worst_direction=None, probes=[])
+    pairs = _build_pairs(board, (targets,) if isinstance(targets, PairTarget) else targets)
+    if isinstance(pairs, str):
+        raise ValueError(pairs)
+    if any(r.required_mm is None for p in pairs for r in (
+            p.target.thresholds.clearance, p.target.thresholds.creepage, p.target.thresholds.x_groove)):
+        raise ValueError(RULE_UNVERIFIED)
+    if document is not None:
+        if document.doc_type != "PCB" or document.doc_uuid != board.board_uuid:
+            raise ValueError("INVALID_TARGET_DOCUMENT")
+        keep_outs = (*keep_outs, *document_keep_outs(document))
+    existing = _existing_cuts(board, fab, document)
+    obstacles = _Obstacles(board, fab, keep_outs, existing, isolation_refs)
+
+    def finite(value):
+        return value if math.isfinite(value) else None
+
+    def evaluate(batch):
+        codes = sorted(obstacles.check(batch))
+        measured = _measure(board, pairs, existing, fab, batch)
+        rows = []
+        for nominal, worst, margin in zip(measured.nominal, measured.worst, measured.margins, strict=True):
+            n, w = nominal.creepage, worst.creepage
+            rows.append(dict(
+                net_a=n.net_a, net_b=n.net_b, layer_id=n.layer_id,
+                passed=nominal.passed and worst.passed, min_margin_mm=finite(margin),
+                worst_creepage_lower_mm=finite(w.lower_mm), worst_creepage_upper_mm=finite(w.upper_mm),
+                nominal_creepage_lower_mm=finite(n.lower_mm), nominal_creepage_upper_mm=finite(n.upper_mm)))
+        index = min(range(len(rows)), key=measured.margins.__getitem__)
+        return dict(rows[index], passed=not codes and measured.passed, obstacle_codes=codes, targets=rows)
+
+    baseline = evaluate(slots)
+    result.update((f"baseline_{key}", value) for key, value in baseline.items())
+    # max() keeps the first canonical slot on a length tie.
+    primary = max(slots, key=_slot_overall_length)
+    length = math.dist(primary.start, primary.end)
+    ux, uy = ((b - a) / length for a, b in zip(primary.start, primary.end))
+    probes = []
+    for direction, x, y in (("axial+", ux, uy), ("axial-", -ux, -uy),
+                            ("lateral+", -uy, ux), ("lateral-", uy, -ux)):
+        dx, dy = offset_mm * x, offset_mm * y
+        shifted = tuple(Slot((s.start[0] + dx, s.start[1] + dy),
+                             (s.end[0] + dx, s.end[1] + dy), s.width_mm) for s in slots)
+        probes.append(dict(evaluate(shifted), direction=direction, shift_mm=[dx, dy]))
+    worst = min(probes, key=lambda p: (p["min_margin_mm"] if p["min_margin_mm"] is not None else -math.inf,
+                                       p["passed"]))
+    return dict(result, probes=probes, all_probes_passed=all(p["passed"] for p in probes),
+                collapsed_directions=[p["direction"] for p in probes if baseline["passed"] and not p["passed"]],
+                min_probe_margin_mm=worst["min_margin_mm"], worst_direction=worst["direction"])
 
 
 def _candidates(pair: _Pair, path: tuple[XY, ...], widths: tuple[float, ...]) -> Iterator[Slot]:
@@ -513,14 +621,66 @@ def _check_native_creepage(board: BoardIR, target: PairTarget, notes: list[Diagn
     return None
 
 
+def _trim_batch(batch: _Batch, board: BoardIR, pairs: list[_Pair], existing: list[SlotInput],
+                fab: FabProfile, obstacles: _Obstacles, *, profile: PlanProfile,
+                min_width_mm: float, margin_floor: float) -> _Batch:
+    """Try narrower tools, then shorten each end with the other end fixed."""
+    if profile == "max_margin":
+        return batch
+    current = list(batch.slots)
+    best = batch
+
+    def accept(i: int, candidate: Slot) -> bool:
+        nonlocal best
+        if candidate.area_mm2 >= current[i].area_mm2:
+            return False
+        # Keep stable indices for trimming, canonical indices for witness IDs.
+        slots = tuple(sorted((*current[:i], candidate, *current[i+1:])))
+        if obstacles.check(slots):
+            return False
+        trial = _measure(board, pairs, existing, fab, slots)
+        if (not trial.passed or min(trial.margins) < margin_floor
+                or any(not p.creepage.path_points_mm or p.clearance.state != "PASS"
+                       for p in (*trial.nominal, *trial.worst))):
+            return False
+        current[i], best = candidate, trial
+        return True
+
+    for i, slot in enumerate(current):
+        if slot.width_mm > min_width_mm:
+            accept(i, Slot(slot.start, slot.end, min_width_mm))
+    for i, original in enumerate(current):
+        # Snapping an almost vertical axis can reverse Slot's canonical order.
+        for a in (original.start, original.end):
+            slot = current[i]
+            b = slot.end if a == slot.start else slot.start
+            length = math.dist(a, b)
+            if length <= 0.5:
+                continue
+            low, high = 0.0, 1 - 0.5 / length
+            for _ in range(10):
+                t = (low + high) / 2
+                tip = (round(a[0] + t * (b[0] - a[0]), 4), round(a[1] + t * (b[1] - a[1]), 4))
+                if math.dist(tip, b) >= 0.5 and accept(i, Slot(tip, b, slot.width_mm)):
+                    low = t
+                else:
+                    high = t
+    return best
+
+
 def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, board_sha256: str,
              fab: FabProfile = FabProfile(), keep_outs: Iterable[BaseGeometry] = (),
-             document: Document | None = None, isolation_refs: Iterable[str] = ()) -> FixPlan:
+             document: Document | None = None, isolation_refs: Iterable[str] = (),
+             profile: PlanProfile = "max_margin") -> FixPlan:
     """Return a preview or a validated plan, never modify the board or the source."""
+    if profile not in PLAN_PROFILES:
+        raise ValueError(f"unknown plan profile: {profile}")
     targets = (targets,) if isinstance(targets, PairTarget) else tuple(targets)
     rules = {"fab": asdict(fab), "targets": [
         dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, air_tol_mm=t.air_tol_mm,
              thresholds=trace_pair_thresholds(t.thresholds)) for t in targets]}
+    if profile != "max_margin":
+        rules["profile"] = profile
     notes = []
     before = _Batch((), (), (), ())
 
@@ -556,30 +716,14 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
     blocks = _board_blocks(board, fab)
     if blocks:
         return result("REFUSED", sorted(blocks))
-    if not targets:
-        return result("REFUSED", [UNKNOWN_DOMAIN])
-
-    pairs, air_checks, shifts = [], [], []
-    for t in targets:
-        if t.layer_id not in (1, 2):
-            return result("REFUSED", ["UNSUPPORTED_LAYER"])
-        if not t.net_a or not t.net_b or t.net_a == t.net_b or UNKNOWN_DOMAIN in (t.net_a, t.net_b):
-            return result("REFUSED", [UNKNOWN_DOMAIN])
-        a, b = (_net_copper(board.copper, net, t.layer_id) for net in (t.net_a, t.net_b))
-        if a.geom.is_empty or b.geom.is_empty:
-            return result("REFUSED", ["MISSING_CONDUCTOR"])
-        required = t.thresholds.clearance.required_mm
-        # Cuts never alter the copper. Resolve the contacts once for the entire search.
-        air = compute_clearance(a, b, required, net_a=t.net_a, net_b=t.net_b,
-                                layer_id=t.layer_id, tol_mm=t.air_tol_mm)
-        air = _attribute_clearance(air, board.copper)
-        pair = _Pair(t, a, b, air)
-        pairs.append(pair)
-        air_checks.append(PairCheck(air, None))
-        if air.lower_mm < required or air.upper_mm < required:
-            shifts.append(pair.suggestion())
+    pairs = _build_pairs(board, targets)
+    if isinstance(pairs, str):
+        return result("REFUSED", [pairs])
+    shifts = [p.suggestion() for p in pairs
+              if min(p.air.lower_mm, p.air.upper_mm) < p.target.thresholds.clearance.required_mm]
     if shifts:
-        before = _Batch((), tuple(air_checks), tuple(air_checks), ())
+        air_checks = tuple(PairCheck(p.air, None) for p in pairs)
+        before = _Batch((), air_checks, air_checks, ())
         return result("REFUSED", [CLEARANCE_FAIL], suggestions=shifts)
 
     if document is not None:
@@ -600,9 +744,15 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
         return result("REFUSED", ["NO_SURFACE_PATH"])
     x = max(t.thresholds.x_groove.required_mm for t in targets)
     tool = evaluate_slot_effectiveness(1.6, x, fab)
-    widths = tuple(dict.fromkeys((tool.preferred_auto_slot_width_mm, max(1.2, tool.min_auto_slot_width_mm))))
+    min_width = max(1.2, tool.min_auto_slot_width_mm)
+    widths = tuple(dict.fromkeys((tool.preferred_auto_slot_width_mm, min_width)))
     air_bound = min(p.clearance.lower_mm - t.thresholds.clearance.required_mm
                     for p, t in zip(before.worst, targets))
+    balanced_floor = min(0.25, max(0.0, air_bound))
+
+    def rank(batch):
+        return batch.rank_for(profile, balanced_floor=balanced_floor)
+
     rejected = Counter()
     seen = set()
     beam = [before]
@@ -638,7 +788,7 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                     continue
                 # Air cannot improve. Rank the actual candidate, including any
                 # shortening, before pruning against the third passing batch.
-                if len(finalists) == _TOP_PLANS:
+                if profile == "max_margin" and len(finalists) == _TOP_PLANS:
                     bound = _Batch.rank_key(slots, air_bound)
                     if bound >= finalists[-1].rank():
                         continue
@@ -651,13 +801,18 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
                     continue
                 if trial.passed:
                     finalists.append(trial)
-                    finalists.sort(key=_Batch.rank)
+                    finalists.sort(key=rank)
                     del finalists[_TOP_PLANS:]
                 else:
                     children.append(trial)
-        # At equal margin, all deeper batches lose on slot count.
-        if not children or (len(finalists) == _TOP_PLANS and min(finalists[-1].margins) >= air_bound):
+        # Once the leading rank criterion is optimal, deeper batches lose on slot count.
+        if not children:
             break
+        if len(finalists) == _TOP_PLANS:
+            if (profile == "min_cut"
+                    or (profile == "balanced" and min(finalists[-1].margins) >= balanced_floor)
+                    or (profile == "max_margin" and min(finalists[-1].margins) >= air_bound)):
+                break
         beam = sorted(children, key=_Batch.beam_rank)[:BEAM_WIDTH]
     for code, count in sorted(rejected.items()):
         blockers = obstacles.blocked_by[code]
@@ -677,6 +832,14 @@ def plan_fix(board: BoardIR, targets: PairTarget | Iterable[PairTarget], *, boar
     if not finalists:
         notes.append(Diagnostic(SEARCH_LIMIT, "bounded search exhausted, feasibility unknown"))
         return result("REFUSED", [SEARCH_LIMIT, *sorted(rejected)])
+    if profile != "max_margin":
+        unique = {batch.slots: batch for batch in finalists}
+        for batch in finalists:
+            floor = 0.0 if profile == "min_cut" else min(0.25, max(0.0, min(batch.margins)))
+            trimmed = _trim_batch(batch, board, pairs, existing, fab, obstacles, profile=profile,
+                                  min_width_mm=min_width, margin_floor=floor)
+            unique[trimmed.slots] = trimmed
+        finalists = sorted(unique.values(), key=rank)[:_TOP_PLANS]
     best = finalists[0]
     comparisons = []
     for i, slot in enumerate(best.slots):

@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from .fab import FabProfile
     from .log import Document
     from .model import BoardIR
-    from .plan import FixPlan, PairTarget
+    from .plan import FixPlan, PairTarget, PlanProfile
     from .reader import LoadedProject
     from .receipt import Receipt
 
@@ -135,14 +135,14 @@ class Assessment:
                       project_sha256=self.project.sha256, board_sha256=self.sha,
                       project_kind=self.project.project_kind, config_sha256=self.config_sha)
 
-    def plan(self) -> FixPlan | None:
+    def plan(self, *, profile: PlanProfile = "max_margin") -> FixPlan | None:
         from .plan import plan_fix
 
         if self.blocks:
             return None
         return plan_fix(self.board, self.targets, board_sha256=self.sha,
                         fab=self.fab, document=self.doc,
-                        isolation_refs=self.isolation_refs)
+                        isolation_refs=self.isolation_refs, profile=profile)
 
     def check_snapshot(self):
         from .reader import _local_sources, _tree_hash
@@ -391,7 +391,7 @@ def _finite(value):
     return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
-def preview(a: Assessment, plan: FixPlan | None):
+def preview(a: Assessment, plan: FixPlan | None, *, sensitivity=None):
     from .remediation import build_remediation
     from .report import PACKAGE_BOUNDARY
 
@@ -401,12 +401,15 @@ def preview(a: Assessment, plan: FixPlan | None):
     state = "PASS" if status in ("PLANNED", "NO_CHANGE") else a.geometry
     if status == "REFUSED" and state == "PASS":
         state = "UNMEASURED"
-    return result(state, reasons, status=status, geometry_before=a.geometry,
-                  project_sha256=a.project.sha256, planId=plan.plan_id if plan else None,
-                  board_uuid=a.board.board_uuid, title=a.board.title, board_sha256=a.sha,
-                  display_findings=a.display_findings, units="um", package_boundary=PACKAGE_BOUNDARY,
-                  diff=diff, refusal_codes=reasons, remediation=build_remediation(a, plan),
-                  underbody_policy=a.underbody_policy, barrier_scope=a.barrier_scope)
+    response = result(state, reasons, status=status, geometry_before=a.geometry,
+                      project_sha256=a.project.sha256, planId=plan.plan_id if plan else None,
+                      board_uuid=a.board.board_uuid, title=a.board.title, board_sha256=a.sha,
+                      display_findings=a.display_findings, units="um", package_boundary=PACKAGE_BOUNDARY,
+                      diff=diff, refusal_codes=reasons, remediation=build_remediation(a, plan),
+                      underbody_policy=a.underbody_policy, barrier_scope=a.barrier_scope)
+    if sensitivity is not None:
+        response["sensitivity"] = sensitivity
+    return response
 
 
 def apply(a: Assessment, plan: FixPlan, *, out_dir=None):
@@ -476,7 +479,10 @@ def _check_receipt(a: Assessment, receipt: Receipt):
             raise OperationError("INVALID_RECEIPT")
     targets = [dict(net_a=t.net_a, net_b=t.net_b, layer_id=t.layer_id, air_tol_mm=t.air_tol_mm,
                     thresholds=f["thresholds"]) for t, f in zip(a.targets, a.findings, strict=True)]
-    if receipt.rules_snapshot != {"targets": targets, "fab": asdict(a.fab)}:
+    expected = {"targets": targets, "fab": asdict(a.fab)}
+    if (profile := receipt.rules_snapshot.get("profile")) in ("min_cut", "balanced"):
+        expected["profile"] = profile
+    if receipt.rules_snapshot != expected:
         a.blocks.append("RULE_SNAPSHOT_MISMATCH")
         a.codes.append("RULE_SNAPSHOT_MISMATCH")
         a.geometry = _state([a.geometry, "UNMEASURED"])
@@ -914,13 +920,21 @@ def _report(args):
 
 
 def _fix(args):
+    from .plan import analyze_slot_position_sensitivity
     from .receipt import _write_receipt
 
     if args.apply:
         _writable_project(args.project)
     a = assess(args.project, args.config, args.board)
-    plan = a.plan()
+    plan = a.plan(profile=args.profile)
+    sensitivity = None
+    if args.offset_stress is not None and plan and plan.slots:
+        sensitivity = analyze_slot_position_sensitivity(
+            a.board, a.targets, plan.slots, fab=a.fab, offset_mm=args.offset_stress,
+            document=a.doc, isolation_refs=a.isolation_refs)
     if not args.apply or not plan or not plan.writable():
+        if sensitivity is not None:
+            return preview(a, plan, sensitivity=sensitivity), a, plan
         return preview(a, plan), a, plan
     if args.receipt:
         out = _output_path(args.receipt, args.project, args.config)
@@ -928,6 +942,8 @@ def _fix(args):
             raise OperationError("RECEIPT_EXISTS")
         out.parent.mkdir(parents=True, exist_ok=True)
     receipt, response = apply(a, plan, out_dir=args.out_dir)
+    if sensitivity is not None:
+        response["sensitivity"] = sensitivity
     if args.receipt:
         # M5 has already persisted its unique, rollback-capable receipt.
         try:
@@ -970,7 +986,26 @@ def _inspection_lines(findings):
             yield line
 
 
-def _fix_lines(a, plan):
+def _sensitivity_lines(sensitivity):
+    def status(passed):
+        return "PASS" if passed else "FAIL"
+
+    def endpoint(value, rounding):
+        return "—" if value is None else _mm(rounding(value * 1000))
+
+    collapsed = ", ".join(sensitivity["collapsed_directions"]) or "无"
+    yield (f"槽位偏移压力测试  偏移={sensitivity['offset_mm']:.3f} mm  "
+           f"基线={status(sensitivity['baseline_passed'])}  四向测试={status(sensitivity['all_probes_passed'])}  "
+           f"失效方向={collapsed}")
+    for p in sensitivity["probes"]:
+        codes = ", ".join(p["obstacle_codes"]) or "无"
+        lower = endpoint(p["worst_creepage_lower_mm"], math.floor)
+        upper = endpoint(p["worst_creepage_upper_mm"], math.ceil)
+        yield f"  {p['direction']}  {status(p['passed'])}  最坏爬电=[{lower}, {upper}] mm  障碍={codes}"
+    yield sensitivity["disclaimer"]
+
+
+def _fix_lines(a, plan, *, sensitivity=None):
     from .report import _metric
 
     def xy(p):
@@ -981,25 +1016,37 @@ def _fix_lines(a, plan):
         return f"{value} mm {m['state']}"
 
     if plan:
+        profile = plan.rules_snapshot.get("profile", "max_margin")
+        if profile != "max_margin":
+            yield "注：min_cut / balanced 仅优化铣槽长度与切削面积，不代表板件机械刚度认证。"
         for i, slot in enumerate(plan.slots, 1):
             yield (f"slot {i}  start={xy(slot.start)} mm  end={xy(slot.end)} mm  "
                    f"width={slot.width_mm:.3f} mm")
         if plan.alternatives:
             air_limit = min(check.clearance.lower_mm - target.thresholds.clearance.required_mm
                             for check, target in zip(plan.after_worst, a.targets, strict=True))
-            yield (f"alternatives:  最小裕量降序（受空气间隙约束，最高 {air_limit:.3f} mm），"
-                   "槽数、总面积升序，同分按槽坐标排序")
+            if profile == "min_cut":
+                yield "alternatives:  min_cut 按槽数、总长度、总面积升序，再按最小裕量降序"
+            elif profile == "balanced":
+                floor = min(0.25, max(0.0, air_limit))
+                yield f"alternatives:  balanced 优先保留 {floor:.3f} mm 裕量，再按槽数、总面积、总长度升序"
+            else:
+                yield (f"alternatives:  最小裕量降序（受空气间隙约束，最高 {air_limit:.3f} mm），"
+                       "槽数、总面积升序，同分按槽坐标排序")
             for option in plan.alternatives:
                 label = " selected" if option["selected"] else ""
                 cuts = " / ".join(f"{s['width_mm']:.3f} mm {xy(s['start'])}→{xy(s['end'])}"
                                   for s in option["slots"])
                 yield (f"  #{option['rank']}{label}  margin={option['min_worst_margin_mm']:.3f} mm  "
-                       f"slots={option['slot_count']}  area={option['total_area_mm2']:.3f} mm²  "
+                       f"slots={option['slot_count']}  length={option['total_length_mm']:.3f} mm  "
+                       f"area={option['total_area_mm2']:.3f} mm²  "
                        f"copper_margin={option['min_copper_margin_mm']:.3f} mm  {cuts}")
         if plan.status == "REFUSED":
             for note in plan.diagnostics:
                 if note.code in plan.refusal_codes and note.source:
                     yield f"  {note.code}  {note.message}"
+    if sensitivity is not None:
+        yield from _sensitivity_lines(sensitivity)
     # A clearance refusal short-circuits planning. The assessment still has both
     # creepage measurements, and there is no hypothetical after-state to claim.
     for i, f in enumerate(a.display_findings):
@@ -1082,7 +1129,7 @@ def _format_text(response, command, assessment=None, plan=None):
     if "fab" in response:
         lines.extend(_fab_lines(response["fab"]))
     if assessment is not None and command == "fix":
-        lines.extend(_fix_lines(assessment, plan))
+        lines.extend(_fix_lines(assessment, plan, sensitivity=response.get("sensitivity")))
     if assessment is not None:
         from .report import PACKAGE_BOUNDARY
 
@@ -1157,6 +1204,11 @@ def _parser():
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true")
             mode.add_argument("--apply", action="store_true")
+            # Keep parser construction independent of geometry imports for doctor.
+            sub.add_argument("--profile", choices=("max_margin", "min_cut", "balanced"), default="max_margin",
+                             help="按最大裕量、最短铣槽或保留裕量后减小切削面积选槽")
+            sub.add_argument("--offset-stress", type=float, default=None, metavar="MM",
+                             help="对候选槽做离散四向偏移压力测试，不等同于连续全方向最坏证明")
             sub.add_argument("--out-dir", type=Path, help="写回时存放备份和回执")
         elif name == "verify":
             sub.add_argument("--before", type=Path)
@@ -1203,6 +1255,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--slot-index must be non-negative")
     if args.command == "inspect" and args.pd and not args.pair:
         parser.error("--pd requires --pair")
+    if (args.command == "fix" and args.offset_stress is not None
+            and (not math.isfinite(args.offset_stress) or args.offset_stress <= 0)):
+        parser.error("--offset-stress must be positive and finite")
     as_text = getattr(args, "format", None) == "text"
     assessment = plan = None
     try:

@@ -142,6 +142,20 @@ Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $p "pcb/main.epcb2")
 
 成功返回 `RESTORED` 和原始 `sha256`，退出 `0`。如果源文件或备份已变化，遇到 `STALE_FILE` 应停止并保留现场。HTML 仍记录生成时的板状态。若写回曾返回 `APPLIED / RECEIPT_COPY_FAILED`（退出 `2`），PCB 已改动，请使用响应中 `receipt` 指向的原始回执，勿重试写回或使用冲突路径。
 
+## 第 8 条进阶算法 · 临界复算、槽位偏移与选槽
+
+在尚未写回的合成副本 `$p` 上比较方案。写回时沿用预演选定的 `--profile`，非默认策略会写入规则快照并绑定 `planId`。
+
+```powershell
+python -m creepguard.cli fix $p --dry-run --profile min_cut --offset-stress 0.20 --format text
+python -m creepguard.cli fix $p --dry-run --profile balanced
+```
+
+- **自适应边界细化（Adaptive Boundary Refinement）** 仅在沿面下界 < 要求 ≤ 上界时继续加密。默认首轮区间目标为 0.05 mm，复算目标为 0.008 mm，最多 1024 段。出现 `ADAPTIVE_REFINED` 表示实际进行了复算。若区间仍跨阈值，保留 `UNMEASURED`。Python 接口可设 `adaptive_refine=False`，未另设 `refine_max_segments` 时会尊重小于 256 的分段上限。
+- **连续保守下界** 在 `creepguard.toml` 的 `[fab]` 中分别设置槽宽公差 `slot_width_tol_mm`（默认 ±0.20 mm）和位置误差半径 `position_err_mm`（默认 0）。先用最小槽宽判断是否达到计槽门槛 X。最坏模式再将有效槽每侧向内收缩半个宽度公差加位置误差，只给所有允许平移下必被铣去的部分计入绕行距离。槽芯为空时不增加沿面距离。
+- **偏移测试** `--offset-stress 0.20` 将整批新槽沿最长槽的轴向和法向各平移 ±0.20 mm，保留已配置的制造公差，逐向复核障碍和全部目标。JSON 的 `sensitivity.collapsed_directions` 标出基线通过后失效的方向。离散 4 向偏移压力测试用于识别临界槽位敏感性，不等同于连续全方向最坏证明。连续保守下界请配置 `fab.position_err_mm`。压力测试不改变写回判定。
+- **工程选槽** `--profile max_margin|min_cut|balanced` 默认选用 `max_margin`，即选择最小裕量最大的方案。`min_cut` 优先减少槽数、总长度（含圆端）和切削面积。`balanced` 优先保留 0.25 mm 裕量（受空气余量上限约束），再减少槽数、面积和长度。两种新策略都在缩窄、缩短后复验全部目标的名义和最坏状态。`min_cut` / `balanced` 仅优化铣槽长度与切削面积，不代表板件机械刚度认证。
+
 ## 反例和其他 CLI 用法
 
 沿用上面的 `$demo`，把另外两套工程也复制到临时目录。
