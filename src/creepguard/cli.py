@@ -6,6 +6,8 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
+import stat
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -527,6 +529,109 @@ def _native_project_path(project: LoadedProject) -> str | None:
     return str(path.resolve())
 
 
+def _readiness(a: Assessment):
+    from .remediation import _pour_location, build_remediation
+
+    codes = [c for c in a.codes if c in ("MISSING_POURED_CACHE", "MISSING_OUTLINE", "INVALID_OUTLINE")]
+    missing = [_pour_location(p) for p in a.board.pours if p.source_id not in a.board.poured_ids]
+    outline = a.board.outline
+    valid = (outline is not None and not outline.is_empty and outline.is_valid
+             and "MISSING_OUTLINE" not in codes and "INVALID_OUTLINE" not in codes)
+    ready = valid and not missing and not codes
+    return result(a.geometry, codes, status="READY" if ready else "UNMEASURED",
+                  exit_code=0 if ready else 2, ready=ready, outline_valid=valid,
+                  missing_pours=missing, remediation=build_remediation(a), board_uuid=a.board.board_uuid,
+                  title=a.board.title, board_sha256=a.sha)
+
+
+def _prepare_destination(project, out_dir):
+    _writable_project(project)
+    root = project_root(project).resolve()
+    if out_dir is not None and not out_dir.is_symlink():
+        dest = out_dir.resolve()
+        if not dest.exists() and not dest.is_relative_to(root) and not root.is_relative_to(dest):
+            return root, dest
+    raise OperationError("UNSAFE_OUTPUT", "--out-dir 必须是源工程目录以外的全新目录。")
+
+
+def _reject_copy_links(directory, names):
+    # copytree follows links by default, including Windows directory junctions.
+    for name in names:
+        entry = Path(directory) / name
+        info = entry.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise OperationError("UNSAFE_OUTPUT", f"工程包含链接或重解析点，拒绝复制 {entry}")
+    return []
+
+
+def _prepare(args):
+    if not args.rebuild_pours:
+        return _readiness(assess(args.project, args.config, args.board))
+
+    root, dest = _prepare_destination(args.project, args.out_dir)
+    a = assess(args.project, args.config, args.board)
+    before = _readiness(a)
+
+    marker = _native_project_path(a.project)
+    if (not marker or a.source is None or a.source.suffix.lower() != ".epcb2"
+            or a.source.resolve().parent != root / "pcb" or "MULTIPLE_PCB_SOURCES" in a.blocks):
+        raise OperationError("INVALID_SOURCE", "需要唯一的 .eprj3 工程和所选板的 pcb/*.epcb2 源文件。")
+    copy_project = dest / Path(marker).name
+    copy_board = dest / "pcb" / a.source.name
+    try:
+        shutil.copytree(root, dest, ignore=_reject_copy_links)
+    except FileExistsError as exc:
+        raise OperationError("UNSAFE_OUTPUT") from exc
+    a.check_snapshot()
+    if _digest(copy_board) != a.sha:
+        raise OperationError("STALE_FILE")
+    evidence = dict(original_project_path=str(args.project.resolve()), copy_project_path=str(copy_project),
+                    original_board_sha256=a.sha, missing_pours_before=len(before["missing_pours"]),
+                    board_uuid=a.board.board_uuid)
+
+    def unmeasured(code, **fields):
+        return {**before, **evidence, "status": "UNMEASURED", "exit": 2, "codes": [code], **fields}
+
+    if not args.session or not args.session.strip():
+        return unmeasured("SESSION_REQUIRED", message=(
+            f"请在嘉立创 EDA 专业版 V4.1.103+ 打开副本 {copy_project} 并激活目标 PCB。"
+            "重建需传入该副本的 --session <id>，已有 --out-dir 不可覆盖。"))
+    live = native.rebuild_pours_live(copy_project, board_uuid=a.board.board_uuid, session_id=args.session)
+    evidence.update(rebuilt_count=live.get("rebuilt_count"), saved=live.get("saved"), identity=live.get("identity"))
+    if live["status"] != "PASS":
+        return unmeasured(live["code"])
+
+    # A successful save() only acknowledges the request. Read the exact selected PCB again.
+    try:
+        after = assess(copy_project, args.config, a.board.board_uuid)
+        digest = _digest(copy_board)
+    except (OSError, ValueError, OperationError) as exc:
+        return unmeasured("DISK_SAVE_UNCONFIRMED", message=str(exc))
+    if (dest.resolve() != dest or after.source != copy_board or after.board.board_uuid != a.board.board_uuid
+            or after.sha != digest or "MULTIPLE_PCB_SOURCES" in after.blocks):
+        return unmeasured("DISK_SAVE_UNCONFIRMED")
+    # A truncated file can still parse as the same PCB with zero missing caches.
+    if {p.source_id for p in a.board.pours} - {p.source_id for p in after.board.pours}:
+        return unmeasured("DISK_SAVE_UNCONFIRMED", after_board_sha256=digest,
+                          message="副本缺少原有的 POUR 记录，无法确认重建结果。")
+    summary = _readiness(after)
+    remaining = len(summary["missing_pours"])
+    codes = []
+    if evidence["missing_pours_before"] and digest == a.sha:
+        codes.append("DISK_SAVE_UNCONFIRMED")
+    elif remaining:
+        codes.append("MISSING_POURED_CACHE")
+    receipt = dest / "prepare_receipt.json"
+    proof = result(after.geometry, codes, status="UNMEASURED" if codes else "PREPARED",
+                   exit_code=2 if codes else 0, after_board_sha256=digest,
+                   missing_pours_after=remaining, **evidence)
+    with receipt.open("x", encoding="utf-8") as stream:
+        json.dump(proof, stream, ensure_ascii=False, allow_nan=False, indent=2)
+        stream.write("\n")
+    return {**summary, **proof, "receipt": str(receipt)}
+
+
 def verify(project, config=None, before=None, *, require_native_drc=False,
            native_compare=False, manifest=None, receipt=None, session_id=None, fab=None):
     response, _ = _verify(project, config, before, require_native_drc=require_native_drc,
@@ -962,6 +1067,18 @@ def _format_text(response, command, assessment=None, plan=None):
     if "geometry_before" in response:
         status += f"  geometry_before={response['geometry_before']}"
     lines.append(status + "  " + " ".join(response["codes"]))
+    if command == "prepare" and "ready" in response:
+        from .remediation import _location_lines
+
+        lines.append(f"几何输入{'已就绪' if response['ready'] else '未就绪'}  "
+                     f"板框{'有效' if response['outline_valid'] else '无效或缺失'}  "
+                     f"缺少 POURED 缓存的覆铜共 {len(response['missing_pours'])} 个")
+        for pour in response["missing_pours"]:
+            lines.extend("  " + line for line in _location_lines(pour))
+        if "copy_project_path" in response:
+            lines.append(f"工程副本  {response['copy_project_path']}")
+        if "missing_pours_after" in response:
+            lines.append(f"缺缓存覆铜  {response['missing_pours_before']} → {response['missing_pours_after']}")
     if "fab" in response:
         lines.extend(_fab_lines(response["fab"]))
     if assessment is not None and command == "fix":
@@ -1003,6 +1120,7 @@ def _parser():
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
         ("doctor", "检查运行环境和原生客户端"),
+        ("prepare", "只读检查板框和覆铜缓存，可在全新工程副本中重建覆铜"),
         ("inspect", "只读检查隔离距离"),
         ("fix", "规划开槽修复，默认只预演"),
         ("verify", "复验几何结果和原生 DRC 证据"),
@@ -1014,16 +1132,21 @@ def _parser():
         sub = commands.add_parser(name, help=description, description=description, allow_abbrev=False)
         if name not in ("doctor", "mcp"):
             sub.add_argument("project", type=Path)
-        if name in ("inspect", "fix", "verify", "report", "serve"):
+        if name in ("prepare", "inspect", "fix", "verify", "report", "serve"):
             sub.add_argument("--config", type=Path)
-        if name in ("inspect", "fix", "verify"):
+        if name in ("prepare", "inspect", "fix", "verify"):
             sub.add_argument("--format", choices=("json", "text"), default="json")
-        if name in ("inspect", "fix", "report", "serve"):
+        if name in ("prepare", "inspect", "fix", "report", "serve"):
             sub.add_argument("--board")
         if name in ("fix", "verify", "rollback", "report"):
             sub.add_argument("--receipt", type=Path, required=name == "rollback")
         if name == "doctor":
             sub.add_argument("--json", action="store_true")
+        elif name == "prepare":
+            sub.add_argument("--out-dir", type=Path, help="源工程外尚不存在的副本目录")
+            sub.add_argument("--rebuild-pours", action="store_true",
+                             help="在副本中重建全部覆铜并核对落盘结果，需嘉立创 EDA 专业版 V4.1.103+")
+            sub.add_argument("--session", help="已打开工程副本并激活目标 PCB 的会话 ID")
         elif name == "inspect":
             sub.add_argument("--out", type=Path)
             sub.add_argument("--pair", nargs=2, action="append", metavar=("NET_A", "NET_B"),
@@ -1102,6 +1225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "doctor":
             response = doctor()
+        elif args.command == "prepare":
+            response = _prepare(args)
         elif args.command == "inspect":
             assessment = assess(args.project, args.config, args.board,
                                 quick_pairs=args.pair, quick_pd=args.pd)
@@ -1125,6 +1250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return response["exit"]
     except Exception as exc:
         response = failure(exc)
+        if args.command == "prepare":
+            response["status"] = "UNMEASURED"
         text = _format_text(response, args.command) if as_text else json.dumps(response, ensure_ascii=False)
     print(text)
     return response["exit"]

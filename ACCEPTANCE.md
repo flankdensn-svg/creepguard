@@ -39,6 +39,12 @@ python -m creepguard.cli serve benchmarks/synthetic/relay_220v_control
 
 **客户端手工复核（本轮未运行）**　在嘉立创 EDA 专业版「扩展管理器」导入并启用 `dist/creepguard-companion-1.1.0.eext`。激活 PCB，从 CreepGuard 打开面板，导入同板 JSON 或填入启动行的地址与令牌。核对高亮双路径、候选槽、修复坐标、切板阻断和清除标记。结束时按 Ctrl+C 停止服务。Node 模拟宿主测试不计入实机 DRC 或真实板 E3 证据。
 
+## 1.1.0 · 核心 5 副本覆铜重建 (`creepguard prepare`) 与多源筛选台账
+
+- 新增 `native.rebuild_pours_live()` 与 `creepguard prepare`（[cli.py](src/creepguard/cli.py)、[native.py](src/creepguard/native.py)、[test_core5_prepare_and_matrix.py](tests/test_core5_prepare_and_matrix.py)）：默认只读检查缺覆铜缓存与板框就绪度；`--rebuild-pours` 强制要求新的独立 `--out-dir`（绝不修改原工程）、核验会话/路径/UUID 与 `rebuildAllCopperRegions` API（`V4.1.103+`），并对 `PCB_Document.save()` 执行磁盘 SHA-256 强制落盘复核（未变化返回 `UNMEASURED / DISK_SAVE_UNCONFIRMED`）。
+- 实机 `JLCEDA Pro V4.1.148` 突破：在 `IPT60R028G7半桥模块.eprj3` 副本上实测 `rebuildAllCopperRegions()` + `save()`（`94d11593… → e1d4112a…`），缺覆铜缓存由 `16/17` 升至 **`17/17` 清零**（注：异步 JS 返回计数为 `16`，落盘重读确认为 `17`，验证了强制重读磁盘的必要性），解锁真实距离 `+400V ↔ +12V`（L1 `[2.572, 2.573] mm` / L2 `[1.460, 1.461] mm`）。
+- 透明筛选披露见 [SCREENING_LEDGER.md](benchmarks/real_projects/SCREENING_LEDGER.md)：共筛选 **14 个真实开源工程 / 9 个独立上游仓库**（5 块真实隔离/高压 `.eprj3`、5 块非隔离解析回归、2 块文字误命中排除、2 块许可未核实排除；严禁拿非隔离板或无许可仓库凑数）。
+
 ## 1.1.0 · 核心 6 制造文件反向验槽 (`verify --fab`)
 
 - 新增 [fab_verify.py](src/creepguard/fab_verify.py) 并接入 `verify --fab <gerber.zip|GKO|GM1>`（兼容无 `--receipt` 直接校验板内既有槽与配合 `--native-compare` 交叉校核 `manufacturing_hashes`/`manufacturing_slots_verified`）。

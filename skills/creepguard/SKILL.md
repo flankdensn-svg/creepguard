@@ -42,6 +42,7 @@ description: 用 CreepGuard CLI 或 MCP 检查嘉立创 EDA 工程的 PCB 爬电
 | 操作 | 安全调用与核对 |
 | --- | --- |
 | 几何复算 | `creepguard verify P --receipt R.json`。可用 `--before B` 指定基线工程、inspect JSON 或 DRC JSON。核对规则快照、板号、哈希与已写入的槽记录 |
+| 就绪检查与覆铜重建 | `creepguard prepare P --format text`（只读查缺覆铜/板框）；重建须用 `creepguard prepare P --out-dir NEW_DIR --rebuild-pours --session <id>`（强制新副本目录、核验 UUID 并重读磁盘 SHA-256；`save()` 返回 `true` 但未落盘时返 `DISK_SAVE_UNCONFIRMED`）。多源真实工程筛选见 [SCREENING_LEDGER.md](../../benchmarks/real_projects/SCREENING_LEDGER.md) |
 | 制造包反向验槽 | `creepguard verify P --receipt R.json --fab gerber.zip`。支持 `.zip` / `.GKO` / `.GM1` 白名单方言，配准外框、查 PTH `G85` 金属化冲突、校验槽宽/长度/轴差，并用实际 Gerber 槽重算双态爬电。不支持方言返回 `UNMEASURED / FAB_FORMAT_UNSUPPORTED`（非通用 CAM/Gerber LVS） |
 | `verify --session <id>` | `creepguard verify P --receipt R.json --require-native-drc --session <id>`。先由用户打开副本并激活目标 PCB。将占位符替换为匹配路径的实际会话 ID。单传 `--session` 不触发实时 DRC。核对 `ACTIVE_PCB`、会话、完整路径、UUID 与同步状态，禁止自动切板 |
 | `verify --native-compare` | `creepguard verify P --receipt R.json --before before.json --native-compare --manifest M.json`。清单须绑定同板、前后哈希、逐对原生规则、前后 DRC 明细、重开保槽与制造核验。两份明细齐全时 `SUPPLIED_EVIDENCE` 只比较已有证据。实时后测须核对会话并追加 `--require-native-drc --session <id>`。按指南核对 `rule_diffs` 和 `diff.drc` 多重集差，禁止把探测或空差异当实测通过 |

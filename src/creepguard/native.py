@@ -1,4 +1,4 @@
-"""Read-only EasyEDA Pro probes and checkDetailed evidence.
+"""EasyEDA Pro probes, checkDetailed evidence and copy-only pour rebuilding.
 
 An injected runner takes one argv list and returns a decoded CLI envelope
 or a subprocess.CompletedProcess. No client installation is needed for stubs.
@@ -256,8 +256,8 @@ def _policy(geometry: str, native: str, reason: str) -> dict:
 
 # IDMT_ProjectItem has a UUID, not a filesystem path. The desktop session
 # registry supplies the path and waitForReady(path) checks the focused project.
-# Never open, switch, save or close a document on the user's behalf.
-_VERIFY_JS = """
+# Never open, switch or close a document. Only the rebuild operation saves.
+_BIND_PCB_JS = """
 const {session, targetBoardUuid} = __CLI__.args;
 const sessionId = session?.sessionId ?? null;
 const projectPath = session?.path ?? null;
@@ -278,17 +278,45 @@ async function onTarget() {
     tabId = doc.tabId;
     return true;
 }
-if (!sessionId || !projectPath || !await onTarget()) return out;
-try {
-    if (await eda.dmt_Project.waitForReady(projectPath, 5000) !== true) return out;
-    if (await eda.dmt_EditorControl.waitForDocumentReady(tabId, 10000) !== true) return out;
-} catch {
-    return out;
+async function readyOnTarget() {
+    if (!sessionId || !projectPath || !await onTarget()) return false;
+    try {
+        if (await eda.dmt_Project.waitForReady(projectPath, 5000) !== true) return false;
+        if (await eda.dmt_EditorControl.waitForDocumentReady(tabId, 10000) !== true) return false;
+    } catch {
+        return false;
+    }
+    return onTarget();
 }
-if (!await onTarget()) return out;
+if (!await readyOnTarget()) return out;
+"""
+
+_VERIFY_JS = _BIND_PCB_JS + """
 const drc = await eda.pcb_Drc.checkDetailed();
 if (!await onTarget()) return out;
 return {...out, docSynced:true, drc};
+"""
+
+_REBUILD_JS = _BIND_PCB_JS + """
+const unavailable = {...out, docSynced:true, code:"REBUILD_API_UNAVAILABLE"};
+try {
+    if (typeof eda.pcb_PrimitivePour?.rebuildAllCopperRegions !== "function") return unavailable;
+    if (typeof eda.pcb_Document?.save !== "function") return {...out, docSynced:true, code:"SAVE_FAILED"};
+    const rebuilt = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+    if (!Array.isArray(rebuilt)) return unavailable;
+    out.rebuiltCount = rebuilt.length;
+} catch {
+    return unavailable;
+}
+// Rebuilding can take time. Recheck the copy path, project and tab before saving.
+if (!await readyOnTarget()) return out;
+try {
+    out.saved = await eda.pcb_Document.save();
+} catch {
+    return {...out, docSynced:true, code:"SAVE_FAILED"};
+}
+if (!await onTarget()) return out;
+return {...out, docSynced:true};
 """
 
 
@@ -301,28 +329,29 @@ def _project_key(path):
     return os.path.normcase(os.path.abspath(path)) if _present(path) else None
 
 
-def verify_with_native_policy(geometry_status: str, *, require_native_drc: bool = False,
-                              runner=None, expected_project_path: str | Path | None = None,
-                              expected_board_uuid: str | None = None, session_id: str | None = None) -> dict:
-    """Accept live DRC evidence only for the requested session, project and synced PCB."""
-    path = (os.fspath(expected_project_path) if isinstance(expected_project_path, os.PathLike)
-            else expected_project_path)
-    identity = dict(expected_project_path=path, expected_board_uuid=expected_board_uuid,
-                    session_id=session_id, expected_session_id=session_id, actual_session_id=None,
-                    actual_project_path=None, actual_board_uuid=None, doc_synced=False)
+def _pcb_identity(project_path, board_uuid, session_id):
+    path = os.fspath(project_path) if isinstance(project_path, os.PathLike) else project_path
+    return dict(expected_project_path=path, expected_board_uuid=board_uuid,
+                session_id=session_id, expected_session_id=session_id, actual_session_id=None,
+                actual_project_path=None, actual_board_uuid=None, doc_synced=False)
 
-    def verdict(reason, state="UNMEASURED"):
-        return {**_policy(geometry_status, state, reason), "identity": identity}
 
-    if not require_native_drc:
-        return verdict("", "NOT_REQUESTED")
+def _invoke_pcb(identity, runner, *, rebuild=False):
+    """Bind the desktop session before invoke and validate the observed identity afterwards."""
+    session_id = identity["expected_session_id"]
+    path = identity["expected_project_path"]
+    expected_board_uuid = identity["expected_board_uuid"]
     doctor = probe_doctor(runner)
     if doctor["code"] == CLI_NOT_INSTALLED:
-        return verdict(CLI_NOT_INSTALLED)
+        return doctor
     if not all(map(_present, (session_id, path, expected_board_uuid))):
-        return verdict("BOARD_IDENTITY_MISSING")
+        return _unmeasured("BOARD_IDENTITY_MISSING")
     if doctor["status"] != "PASS":
-        return verdict(doctor["code"])
+        return doctor
+    if rebuild:
+        version = re.match(r"[vV]?(\d+)\.(\d+)\.(\d+)", str(doctor["value"].get("version")))
+        if version and tuple(map(int, version.groups())) < (4, 1, 103):
+            return _unmeasured("REBUILD_API_UNAVAILABLE")
 
     args = {"targetBoardUuid": expected_board_uuid}
     # A supplied runner provides the whole invoke envelope. For the desktop
@@ -330,35 +359,69 @@ def verify_with_native_policy(geometry_status: str, *, require_native_drc: bool 
     if runner is None:
         listing = _command(["session", "list"], None)
         if listing["status"] != "PASS":
-            return verdict(listing["code"])
+            return listing
         matches = [s for s in listing["value"] if isinstance(s, dict)
                    and s.get("sessionId") == session_id and s.get("status") == "alive"]
         if len(matches) != 1:
-            return verdict("SESSION_MISMATCH")
+            return _unmeasured("SESSION_MISMATCH")
         active = matches[0]
         identity.update(actual_session_id=active["sessionId"], actual_project_path=active.get("path"))
         if _project_key(active.get("path")) != _project_key(path):
-            return verdict("PROJECT_IDENTITY_MISMATCH")
+            return _unmeasured("PROJECT_IDENTITY_MISMATCH")
         args["session"] = {"sessionId": active["sessionId"], "path": active["path"]}
     result = _command(["invoke", "--session", session_id, "--args", json.dumps(args),
-                       "--code", _VERIFY_JS], runner)
+                       "--code", _REBUILD_JS if rebuild else _VERIFY_JS], runner)
     if result["status"] != "PASS":
-        return verdict(result["code"])
+        return result
     value = result["value"]
     identity.update(actual_session_id=value.get("sessionId"), actual_project_path=value.get("projectPath"),
                     actual_board_uuid=value.get("boardUuid"), doc_synced=value.get("docSynced") is True)
     if value.get("sessionId") != session_id:
-        return verdict("SESSION_MISMATCH")
+        return _unmeasured("SESSION_MISMATCH")
     if _project_key(value.get("projectPath")) != _project_key(path):
-        return verdict("PROJECT_IDENTITY_MISMATCH")
+        return _unmeasured("PROJECT_IDENTITY_MISMATCH")
     if not _present(value.get("boardUuid")):
-        return verdict("BOARD_IDENTITY_MISSING")
+        return _unmeasured("BOARD_IDENTITY_MISSING")
     if value["boardUuid"] != expected_board_uuid:
-        return verdict("BOARD_IDENTITY_MISMATCH")
+        return _unmeasured("BOARD_IDENTITY_MISMATCH")
     if value.get("docSynced") is not True:
-        return verdict("DOC_SYNC_UNCONFIRMED")
+        return _unmeasured("DOC_SYNC_UNCONFIRMED")
+    return result
 
-    report = value.get("drc")
+
+def rebuild_pours_live(project_path, *, board_uuid: str, session_id: str, runner=None) -> dict:
+    """Rebuild and request a save on an already open copy. The caller verifies disk bytes."""
+    identity = _pcb_identity(project_path, board_uuid, session_id)
+    invoked = _invoke_pcb(identity, runner, rebuild=True)
+    value = invoked.get("value", {})
+    count, saved = value.get("rebuiltCount"), value.get("saved")
+    count = count if type(count) is int and count >= 0 else None
+    saved = saved if type(saved) is bool else None
+    code = value.get("code") or invoked["code"]
+    if code == "OK" and count is None:
+        code = "REBUILD_API_UNAVAILABLE"
+    if code == "OK" and saved is not True:
+        code = "SAVE_FAILED"
+    return dict(status="PASS" if code == "OK" else "UNMEASURED", code=code,
+                rebuilt_count=count, saved=saved, identity=identity)
+
+
+def verify_with_native_policy(geometry_status: str, *, require_native_drc: bool = False,
+                              runner=None, expected_project_path: str | Path | None = None,
+                              expected_board_uuid: str | None = None, session_id: str | None = None) -> dict:
+    """Accept live DRC evidence only for the requested session, project and synced PCB."""
+    identity = _pcb_identity(expected_project_path, expected_board_uuid, session_id)
+
+    def verdict(reason, state="UNMEASURED"):
+        return {**_policy(geometry_status, state, reason), "identity": identity}
+
+    if not require_native_drc:
+        return verdict("", "NOT_REQUESTED")
+    invoked = _invoke_pcb(identity, runner)
+    if invoked["status"] != "PASS":
+        return verdict(invoked["code"])
+
+    report = invoked["value"].get("drc")
     rows, complete = _items(report)
     if not isinstance(report, dict) or not complete:
         return verdict("DRC_INCOMPLETE")
